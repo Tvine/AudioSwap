@@ -1,0 +1,277 @@
+use super::*;
+use audio::{Queue, Ring};
+use rustls::{ClientConfig, RootCertStore};
+
+pub fn discover() -> Result<Vec<Peer>> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_broadcast(true)?;
+    socket.set_read_timeout(Some(Duration::from_millis(150)))?;
+    for dest in addresses()
+        .into_iter()
+        .filter_map(|a| a.broadcast)
+        .chain([Ipv4Addr::BROADCAST])
+    {
+        let _ = socket.send_to(FIND, (dest, PORT));
+    }
+    let start = Instant::now();
+    let mut peers = std::collections::BTreeMap::new();
+    let mut packet = [0; 512];
+    while start.elapsed() < Duration::from_millis(850) && peers.len() < 24 {
+        if let Ok((size, SocketAddr::V4(addr))) = socket.recv_from(&mut packet)
+            && addr.port() == PORT
+            && local(*addr.ip())
+            && let Ok(mut peer) = serde_json::from_slice::<Peer>(&packet[..size])
+            && peer.fingerprint.len() == 64
+            && hex::decode(&peer.fingerprint).is_ok()
+        {
+            peer.name = clean(&peer.name);
+            peer.ip = addr.ip().to_string();
+            peers.insert(peer.ip.clone(), peer);
+        }
+    }
+    Ok(peers.into_values().collect())
+}
+
+type Control = StreamOwned<ClientConnection, TcpStream>;
+fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, Session)> {
+    let ip = peer.ip.parse::<Ipv4Addr>()?;
+    ensure!(local(ip), "Нужен адрес ПК в этой локальной сети");
+    let mut socket = TcpStream::connect_timeout(&(ip, PORT).into(), 2 * SECOND)?;
+    *app.socket.lock().unwrap() = Some(socket.try_clone()?);
+    ensure!(app.running());
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(4 * SECOND))?;
+    socket.set_write_timeout(Some(3 * SECOND))?;
+    let mut size = [0; 2];
+    socket.read_exact(&mut size)?;
+    let len = u16::from_be_bytes(size) as usize;
+    ensure!((128..=2048).contains(&len));
+    let mut der = vec![0; len];
+    socket.read_exact(&mut der)?;
+    let id = hash(&der);
+    ensure!(
+        peer.fingerprint.is_empty() || peer.fingerprint == id,
+        "Сертификат ПК изменился"
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(der))?;
+    let cfg = ClientConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut tls = StreamOwned::new(
+        ClientConnection::new(Arc::new(cfg), "audioswap.local".try_into()?)?,
+        socket,
+    );
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock)?;
+    }
+    ensure!(
+        tls.conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .is_some_and(|c| hash(c.as_ref()) == id)
+    );
+    let session = Session::new(tls.conn.export_keying_material([0; 36], LABEL, None)?);
+    let path = app.dir.join(format!("{id}.token"));
+    let token = if path.exists() {
+        fs::read_to_string(&path)?
+    } else {
+        hex::encode(random()?)
+    };
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    udp.set_read_timeout(Some(Duration::from_millis(70)))?;
+    send(
+        &mut tls,
+        &Join {
+            phone: clean(phone),
+            token: token.clone(),
+            port: udp.local_addr()?.port(),
+        },
+    )?;
+    let mut reply = receive(&mut tls)?;
+    if matches!(reply, Reply::Compare) {
+        app.set(|s| {
+            s.code = session.code.clone();
+            s.message = "Сверьте код на компьютере".into()
+        });
+        tls.sock.set_read_timeout(Some(48 * SECOND))?;
+        reply = receive(&mut tls)?;
+        tls.sock.set_read_timeout(Some(4 * SECOND))?;
+    }
+    if !matches!(reply, Reply::Ready) {
+        bail!("Подключение отклонено")
+    }
+    peer.fingerprint = id;
+    fs::create_dir_all(&app.dir)?;
+    if !path.exists() {
+        settings(&path, token.as_bytes())?;
+    }
+    app.set(|s| {
+        s.connected = true;
+        s.code.clear();
+        s.message = "В эфире".into();
+    });
+    Ok((tls, udp, session))
+}
+
+fn stream<P>(
+    app: &Arc<App>,
+    mut tls: Control,
+    udp: UdpSocket,
+    session: Session,
+    open: &impl Fn(Arc<Ring>) -> Result<P>,
+) -> Result<()> {
+    let ip = tls.sock.peer_addr()?.ip();
+    let ring = Ring::new(app.clone());
+    let mut player = open(ring.clone())?;
+    let mut queue = Queue::new(ring.clone());
+    let mut buf = [0; PACKET + 1];
+    let ended = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let heartbeat = scope.spawn(|| -> Result<()> {
+            while app.running() && !ended.load(Acquire) {
+                let stat = app.status();
+                let start = Instant::now();
+                send(
+                    &mut tls,
+                    &Stats {
+                        mode: app.mode.load(Relaxed),
+                        received: stat.received,
+                        lost: stat.lost,
+                        buffer: stat.buffer,
+                        rtt: stat.rtt,
+                    },
+                )?;
+                ensure!(matches!(receive::<Reply>(&mut tls)?, Reply::Pong));
+                app.set(|s| s.rtt = start.elapsed().as_millis() as u32);
+                for _ in 0..10 {
+                    if !app.running() || ended.load(Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+            }
+            Ok(())
+        });
+        let result = (|| -> Result<()> {
+            let mut last = Instant::now();
+            let mut reopen = 0;
+            while app.running() && !heartbeat.is_finished() {
+                match udp.recv_from(&mut buf) {
+                    Ok((size, from)) if from.ip() == ip => {
+                        if let Some((seq, pcm)) = session.open(&mut buf[..size]) {
+                            queue.push(seq, pcm)
+                        }
+                    }
+                    Err(e)
+                        if !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(e.into());
+                    }
+                    _ => {}
+                }
+                if last.elapsed() >= Duration::from_millis(50) {
+                    if ring.disconnected.swap(false, AcqRel) {
+                        drop(player);
+                        reopen += 1;
+                        ensure!(reopen <= 12, "Ошибка аудиовыхода");
+                        player = open(ring.clone())?;
+                    }
+                    app.set(|s| {
+                        s.received = queue.received;
+                        s.lost = queue.lost;
+                        s.buffer = ring.target.load(Relaxed);
+                        s.peak = ring.peak.load(Relaxed);
+                        s.mode = app.mode.load(Relaxed);
+                    });
+                    last = Instant::now();
+                }
+            }
+            Ok(())
+        })();
+        ended.store(true, Release);
+        let _ = heartbeat.join();
+        result
+    })
+}
+
+pub fn run<P>(app: Arc<App>, mut peer: Peer, phone: &str, open: impl Fn(Arc<Ring>) -> Result<P>) {
+    let mut retry = false;
+    let mut attempts = 0;
+    let mut outage = Instant::now();
+    while app.running() {
+        app.set(|s| {
+            *s = State {
+                ip: peer.ip.clone(),
+                name: peer.name.clone(),
+                message: if retry {
+                    "Восстанавливаем связь…"
+                } else {
+                    "Подключение…"
+                }
+                .into(),
+                ..State::default()
+            }
+        });
+        match join(&app, &mut peer, phone) {
+            Ok((tls, udp, session)) => {
+                retry = true;
+                attempts = 0;
+                if stream(&app, tls, udp, session, &open).is_err() {
+                    app.set(|s| {
+                        s.message =
+                            "Не удалось запустить звук. Проверьте аудиовыход телефона".into()
+                    });
+                    break;
+                }
+                outage = Instant::now();
+            }
+            Err(err) => {
+                if !retry
+                    || outage.elapsed() >= 120 * SECOND
+                    || !app.status().code.is_empty()
+                    || err.to_string() == "Подключение отклонено"
+                {
+                    app.set(|s| {
+                        s.message = if !s.code.is_empty() {
+                            "Подключение отклонено или истекло время".into()
+                        } else {
+                            "Не удалось подключиться. Проверьте IP и сеть".into()
+                        }
+                    });
+                    break;
+                }
+                attempts += 1;
+                if attempts % 2 == 0
+                    && let Ok(list) = discover()
+                    && let Some(found) =
+                        list.into_iter().find(|p| p.fingerprint == peer.fingerprint)
+                {
+                    peer = found;
+                }
+            }
+        }
+        app.set(|s| {
+            s.connected = false;
+            s.code.clear();
+            s.peak = 0;
+            s.message = "Восстанавливаем связь…".into()
+        });
+        for _ in 0..15 {
+            if !app.running() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    app.set(|s| {
+        s.connected = false;
+        s.code.clear();
+        s.peak = 0;
+    });
+    app.stop();
+}

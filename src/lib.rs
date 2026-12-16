@@ -1,0 +1,232 @@
+//! Shared transport, pairing and audio engine for both AudioSwap applications.
+use anyhow::{Result, bail, ensure};
+use ring::{
+    aead, digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use rustls::{ClientConnection, StreamOwned, pki_types::CertificateDer};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering::*},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(target_os = "android")]
+mod android;
+pub mod audio;
+pub mod client;
+#[cfg(not(target_os = "android"))]
+pub mod server;
+
+pub const PORT: u16 = 48531;
+pub const PCM: usize = 960;
+const PACKET: usize = 8 + PCM + 16;
+const FIND: &[u8] = b"AudioSwap/1?";
+const SECOND: Duration = Duration::from_secs(1);
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+pub struct Peer {
+    pub ip: String,
+    pub name: String,
+    pub fingerprint: String,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+pub struct State {
+    pub message: String,
+    pub code: String,
+    pub name: String,
+    pub ip: String,
+    pub source: String,
+    pub connected: bool,
+    pub listening: bool,
+    pub received: u64,
+    pub lost: u64,
+    pub buffer: u32,
+    pub mode: u8,
+    pub peak: u32,
+    pub rtt: u32,
+}
+
+pub struct App {
+    pub dir: PathBuf,
+    pub state: Mutex<State>,
+    pub stopped: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+    pub answer: AtomicU8,
+    pub mode: AtomicU8,
+    pub volume: AtomicU8,
+}
+
+impl App {
+    pub fn new(dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            state: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            socket: Mutex::new(None),
+            answer: AtomicU8::new(0),
+            mode: AtomicU8::new(1),
+            volume: AtomicU8::new(90),
+        })
+    }
+    pub fn stop(&self) {
+        self.stopped.store(true, Release);
+        if let Some(tcp) = self.socket.lock().unwrap().take() {
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    pub fn running(&self) -> bool {
+        !self.stopped.load(Acquire)
+    }
+    pub fn set(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.state.lock().unwrap())
+    }
+    pub fn status(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+pub fn addresses() -> Vec<if_addrs::Ifv4Addr> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(a) if !a.ip.is_loopback() => Some(a),
+            _ => None,
+        })
+        .collect()
+}
+fn local(ip: Ipv4Addr) -> bool {
+    (cfg!(test) && ip.is_loopback())
+        || (!ip.is_broadcast()
+            && !ip.is_multicast()
+            && !ip.is_unspecified()
+            && addresses().iter().any(|a| {
+                !a.netmask.is_unspecified()
+                    && ((u32::from(a.ip) ^ u32::from(ip)) & u32::from(a.netmask)) == 0
+            }))
+}
+fn clean(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric() || " .-_".contains(*c))
+        .take(40)
+        .collect()
+}
+fn random() -> Result<[u8; 32]> {
+    let mut b = [0; 32];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| anyhow::anyhow!("Ошибка генератора ключей"))?;
+    Ok(b)
+}
+fn hash(data: &[u8]) -> String {
+    hex::encode(digest::digest(&digest::SHA256, data).as_ref())
+}
+fn settings(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+fn send(w: &mut impl Write, data: &impl Serialize) -> Result<()> {
+    let buf = serde_json::to_vec(data)?;
+    ensure!(buf.len() <= 1024);
+    w.write_all(&(buf.len() as u16).to_be_bytes())?;
+    w.write_all(&buf)?;
+    w.flush()?;
+    Ok(())
+}
+fn receive<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T> {
+    let mut len = [0; 2];
+    r.read_exact(&mut len)?;
+    let size = u16::from_be_bytes(len) as usize;
+    ensure!(size <= 1024);
+    let mut buf = vec![0; size];
+    r.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Join {
+    phone: String,
+    token: String,
+    port: u16,
+}
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Compare,
+    Denied,
+    Ready,
+    Pong,
+}
+#[derive(Serialize, Deserialize)]
+struct Stats {
+    mode: u8,
+    received: u64,
+    lost: u64,
+    buffer: u32,
+    rtt: u32,
+}
+
+// Independent TLS 1.3 exporter bytes bind the displayed code and the UDP key
+// to this handshake. Neither value is sent as part of the application protocol.
+// ring provides a small portable TLS 1.3 backend on Windows and Android.
+// This build uses classical key exchange, without a post-quantum group.
+#[allow(deprecated)]
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+const LABEL: &[u8] = b"EXPORTER-AudioSwap-v1";
+struct Session {
+    code: String,
+    cipher: aead::LessSafeKey,
+}
+impl Session {
+    fn new(secret: [u8; 36]) -> Self {
+        let n = u32::from_be_bytes(secret[32..].try_into().unwrap()) % 1_000_000;
+        let key = aead::UnboundKey::new(&aead::AES_256_GCM, &secret[..32]).unwrap();
+        Self {
+            code: format!("{:06}", n),
+            cipher: aead::LessSafeKey::new(key),
+        }
+    }
+    fn nonce(seq: u64) -> aead::Nonce {
+        let mut bytes = [0; 12];
+        bytes[4..].copy_from_slice(&seq.to_be_bytes());
+        aead::Nonce::assume_unique_for_key(bytes)
+    }
+    #[cfg(not(target_os = "android"))]
+    fn seal(&self, seq: u64, pcm: &[u8; PCM]) -> [u8; PACKET] {
+        let mut buf = [0; PACKET];
+        buf[..8].copy_from_slice(&seq.to_be_bytes());
+        buf[8..8 + PCM].copy_from_slice(pcm);
+        let tag = self
+            .cipher
+            .seal_in_place_separate_tag(Self::nonce(seq), aead::Aad::empty(), &mut buf[8..8 + PCM])
+            .unwrap();
+        buf[8 + PCM..].copy_from_slice(tag.as_ref());
+        buf
+    }
+    fn open<'a>(&self, packet: &'a mut [u8]) -> Option<(u64, &'a [u8])> {
+        if packet.len() != PACKET {
+            return None;
+        }
+        let seq = u64::from_be_bytes(packet[..8].try_into().ok()?);
+        let pcm = self
+            .cipher
+            .open_in_place(Self::nonce(seq), aead::Aad::empty(), &mut packet[8..])
+            .ok()?;
+        Some((seq, pcm))
+    }
+}
+#[cfg(test)]
+mod tests;
