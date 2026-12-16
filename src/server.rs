@@ -155,6 +155,9 @@ impl Server {
     }
 
     fn connect(&self, mut tcp: TcpStream, ip: Ipv4Addr, capture: fn(Sender)) -> Result<()> {
+        // Winsock inherits FIONBIO from our polling listener. TLS uses blocking
+        // reads with deadlines, including while waiting for the first ClientHello.
+        tcp.set_nonblocking(false)?;
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(4 * SECOND))?;
         tcp.set_write_timeout(Some(3 * SECOND))?;
@@ -233,5 +236,40 @@ impl Server {
         alive.store(false, Release);
         let _ = audio.join();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_accepted_socket_waits_for_client_hello() {
+        let dir = std::env::temp_dir().join(hex::encode(random().unwrap()));
+        let server = Server::new(App::new(dir.clone()), "PC").unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Winsock inherits nonblocking mode from the listener; emulate it on Linux.
+        accepted.set_nonblocking(true).unwrap();
+        thread::scope(|scope| {
+            let handler =
+                scope.spawn(|| server.connect(accepted, Ipv4Addr::LOCALHOST, |_| unreachable!()));
+            let mut size = [0; 2];
+            phone.read_exact(&mut size).unwrap();
+            let mut cert = vec![0; u16::from_be_bytes(size) as usize];
+            phone.read_exact(&mut cert).unwrap();
+            assert_eq!(cert, server.cert);
+            // Give the server time to reach its TLS read before the client responds.
+            thread::sleep(Duration::from_millis(100));
+            let closed_early = handler.is_finished();
+            drop(phone);
+            let error = handler.join().unwrap().unwrap_err();
+            assert!(
+                !closed_early,
+                "server quit before TLS ClientHello: {error:#}"
+            );
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 }
