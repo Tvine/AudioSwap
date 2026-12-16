@@ -1,0 +1,70 @@
+name: Verify AudioSwap 0.1.1 on Windows and stage binaries
+on:
+  push:
+    branches: ['tmp/release-v0.1.1-484202668']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Tvine/AudioSwap'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run Rust pairing and audio tests on Windows
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\rc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          $env:PATH = "$($rc.DirectoryName);$env:PATH"
+          rustc --version
+          cargo test --locked --lib
+      - name: Start the actual EXE and verify its listener and certificate response
+        shell: pwsh
+        run: |
+          if ((Get-FileHash release-assets/AudioSwap.exe).Hash -ne '868daaeda6125e1c4893140ccfbc741182eae55df8e3a7f19b809bf9800eb8da') { throw 'EXE hash mismatch' }
+          $app = Start-Process -FilePath "$PWD\release-assets\AudioSwap.exe" -PassThru
+          try {
+            for ($n=0; $n -lt 30; $n++) {
+              if ($app.HasExited) { throw 'Startup failed' }
+              $listener=Get-NetTCPConnection -State Listen -LocalPort 48531 -OwningProcess $app.Id -ErrorAction SilentlyContinue
+              if ($listener) { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if (!$listener) {throw 'No TCP listener'}
+            $localIp = (Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixLength -lt 32 } | Select-Object -First 1).IPAddress
+            $phone = [System.Net.Sockets.TcpClient]::new()
+            $phone.ReceiveTimeout = 4000
+            $phone.Connect($localIp,48531)
+            $stream = $phone.GetStream()
+            $length = $stream.ReadByte()*256 + $stream.ReadByte()
+            if ($length -lt 128 -or $length -gt 2048) {throw 'Bad preamble'}
+            $stream.ReadExactly([byte[]]::new($length),0,$length)
+            Start-Sleep -Milliseconds 250
+            if ($phone.Client.Poll(1000,[System.Net.Sockets.SelectMode]::SelectRead) -and $phone.Available -eq 0) {throw 'Socket closed before ClientHello'}
+            Write-Output 'App is listening and waiting for ClientHello'
+          } finally {
+            if ($phone) { $phone.Dispose() }
+            if (!$app.HasExited) { $app.Kill() }
+          }
+  upload:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Upload to the verified draft
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          echo '868daaeda6125e1c4893140ccfbc741182eae55df8e3a7f19b809bf9800eb8da  AudioSwap.exe' | sha256sum --check
+          echo '81d48b275b426eabfb2b04851a10f0b35f59ced13941dd8f9456cf6e738a985e  AudioSwap.apk' | sha256sum --check
+          gh api repos/Tvine/AudioSwap/releases/484202668 | jq -e '.draft and .tag_name == "v0.1.1" and .target_commitish == "13fc1a695c609e52ed3638061e935841a72cb580" and (.assets | length == 0)'
+          gh release upload v0.1.1 -R Tvine/AudioSwap AudioSwap.apk AudioSwap.exe
