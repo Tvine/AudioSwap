@@ -187,6 +187,7 @@ fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, 
             phone: clean(phone),
             token: token.clone(),
             port: udp.local_addr()?.port(),
+            xor_pairs: true,
         },
     )
     .context(JoinIssue::Request)?;
@@ -240,6 +241,7 @@ fn stream<P>(
                         mode: app.mode.load(Relaxed),
                         received: stat.received,
                         lost: stat.lost,
+                        recovered: stat.recovered,
                         buffer: stat.buffer,
                         rtt: stat.rtt,
                     },
@@ -258,6 +260,7 @@ fn stream<P>(
         let result = (|| -> Result<()> {
             let mut last = Instant::now();
             let mut reopen = 0;
+            let mut waiting = false;
             while app.running() && !heartbeat.is_finished() {
                 match udp.recv_from(&mut buf) {
                     Ok((size, from)) if from.ip() == ip => {
@@ -275,6 +278,17 @@ fn stream<P>(
                     }
                     _ => {}
                 }
+                if queue.waiting() {
+                    queue.expire();
+                }
+                if waiting != queue.waiting() {
+                    waiting = queue.waiting();
+                    udp.set_read_timeout(Some(Duration::from_millis(if waiting {
+                        3
+                    } else {
+                        70
+                    })))?;
+                }
                 if last.elapsed() >= Duration::from_millis(50) {
                     if ring.disconnected.swap(false, AcqRel) {
                         drop(player);
@@ -285,6 +299,7 @@ fn stream<P>(
                     app.set(|s| {
                         s.received = queue.received;
                         s.lost = queue.lost;
+                        s.recovered = queue.recovered;
                         s.buffer = ring.target.load(Relaxed);
                         s.peak = ring.peak.load(Relaxed);
                         s.mode = app.mode.load(Relaxed);

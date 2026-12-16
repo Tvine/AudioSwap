@@ -23,7 +23,7 @@ internal data class Link(
     val active: Boolean = false, val connected: Boolean = false, val message: String = "",
     val name: String = "", val ip: String = "", val code: String = "",
     val peak: Int = 0, val buffer: Int = 0, val rtt: Int = 0,
-    val received: Long = 0, val lost: Long = 0
+    val received: Long = 0, val lost: Long = 0, val recovered: Long = 0
 )
 
 internal object Controls {
@@ -108,7 +108,8 @@ class PlayerService : Service() {
             val v = result.getJSONObject(1)
             val state = Link(result.getBoolean(0), v.getBoolean("connected"), v.getString("message"),
                 v.getString("name"), v.getString("ip"), v.getString("code"), v.getInt("peak"),
-                v.getInt("buffer"), v.getInt("rtt"), v.getLong("received"), v.getLong("lost"))
+                v.getInt("buffer"), v.getInt("rtt"), v.getLong("received"), v.getLong("lost"),
+                v.getLong("recovered"))
             Controls.state.value = state
             if (!state.active) { stopSelf(); return }
             if (!state.connected && focused) {

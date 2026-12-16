@@ -23,6 +23,7 @@ use std::{
 mod android;
 pub mod audio;
 pub mod client;
+mod repair;
 #[cfg(not(target_os = "android"))]
 pub mod server;
 
@@ -50,6 +51,7 @@ pub struct State {
     pub listening: bool,
     pub received: u64,
     pub lost: u64,
+    pub recovered: u64,
     pub buffer: u32,
     pub mode: u8,
     pub peak: u32,
@@ -160,6 +162,8 @@ struct Join {
     phone: String,
     token: String,
     port: u16,
+    #[serde(default)]
+    xor_pairs: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -173,6 +177,8 @@ struct Stats {
     mode: u8,
     received: u64,
     lost: u64,
+    #[serde(default)]
+    recovered: u64,
     buffer: u32,
     rtt: u32,
 }

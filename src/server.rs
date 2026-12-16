@@ -6,6 +6,7 @@ pub struct Sender {
     udp: UdpSocket,
     session: Session,
     seq: u64,
+    repair: Option<repair::Encoder>,
     pub app: Arc<App>,
     alive: Arc<AtomicBool>,
 }
@@ -13,12 +14,22 @@ impl Sender {
     pub fn running(&self) -> bool {
         self.app.running() && self.alive.load(Acquire)
     }
-    pub fn send(&mut self, pcm: &[u8; PCM]) -> Result<()> {
-        let bytes = self.session.seal(self.seq, pcm);
-        self.seq += 1;
+    fn transmit(&self, id: u64, pcm: &repair::Block) -> Result<()> {
+        let bytes = self.session.seal(id, pcm);
         match self.udp.send(&bytes) {
-            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
-            _ => {}
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    pub fn send(&mut self, pcm: &[u8; PCM]) -> Result<()> {
+        let n = self.seq;
+        ensure!(n < repair::REPAIR);
+        self.seq += 1;
+        self.transmit(n, pcm)?;
+        if let Some(encoder) = &mut self.repair
+            && let Some((id, parity)) = encoder.push(n, pcm, self.app.mode.load(Relaxed) == 0)
+        {
+            self.transmit(id, &parity)?;
         }
         let peak = pcm
             .as_chunks::<2>()
@@ -212,6 +223,7 @@ impl Server {
             udp,
             session,
             seq: 0,
+            repair: join.xor_pairs.then(repair::Encoder::new),
             app: self.app.clone(),
             alive: alive.clone(),
         };
@@ -222,10 +234,12 @@ impl Server {
                 && self.phones.lock().unwrap().contains_key(&id)
             {
                 let stat: Stats = receive(&mut tls)?;
+                self.app.mode.store(stat.mode.min(2), Relaxed);
                 self.app.set(|s| {
                     s.mode = stat.mode.min(2);
                     s.received = stat.received;
                     s.lost = stat.lost;
+                    s.recovered = stat.recovered;
                     s.buffer = stat.buffer;
                     s.rtt = stat.rtt;
                 });

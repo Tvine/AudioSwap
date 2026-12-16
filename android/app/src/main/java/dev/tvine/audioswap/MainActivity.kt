@@ -124,12 +124,19 @@ private fun Dashboard() {
                     fontWeight=FontWeight.Bold,fontSize=39.sp,color=Mint,letterSpacing=4.sp)
             } else Wave(link.peak,link.connected)
             if (link.connected) {
-                val loss = 100.0*link.lost/max(1L,link.received+link.lost)
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-                    Metric("Пинг","${link.rtt} мс")
-                    Metric("Буфер","${link.buffer} мс")
-                    Metric("Потери","%.2f %%".format(loss))
+                val missing = link.lost + link.recovered
+                val perPacket = 100.0 / max(1L, link.received + missing)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Metric("Пинг", "${link.rtt} мс")
+                    Metric("Буфер", "${link.buffer} мс")
+                    Metric("Восстановлено", link.recovered.toString())
                 }
+                val before = "%.2f %%".format(missing * perPacket)
+                val after = "%.2f %%".format(link.lost * perPacket)
+                Text("Потери до и после восстановления", Modifier.padding(top = 14.dp),
+                    fontSize = 12.sp, color = Dim)
+                Text("$before   →   $after", fontSize = 17.sp, color = Mint,
+                    fontWeight = FontWeight.SemiBold)
             }
         }
         if (!link.active && devices.size>1) {

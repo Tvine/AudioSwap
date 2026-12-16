@@ -35,71 +35,163 @@ impl Ring {
     }
 }
 
+const HISTORY: usize = 32;
+type Slot = Option<(u64, repair::Block)>;
+
 pub struct Queue {
     ring: Arc<Ring>,
     next: u64,
-    pending: [Option<(u64, [u8; PCM])>; 4],
+    end: u64,
+    // Keep committed originals long enough to reconstruct their partner.
+    data: Box<[Slot]>,
+    parity: Box<[Slot]>,
+    waiting: Option<Instant>,
+    fade_in: bool,
     pub received: u64,
+    pub recovered: u64,
     pub lost: u64,
 }
+
 impl Queue {
     pub fn new(ring: Arc<Ring>) -> Self {
         Self {
             ring,
             next: 0,
-            pending: [None; 4],
+            end: 0,
+            data: vec![None; HISTORY].into_boxed_slice(),
+            parity: vec![None; HISTORY].into_boxed_slice(),
+            waiting: None,
+            fade_in: false,
             received: 0,
+            recovered: 0,
             lost: 0,
         }
     }
-    fn commit(&mut self) {
-        let r = &self.ring;
-        let slot = &mut self.pending[self.next as usize % 4];
-        let packet = slot.take().filter(|(n, _)| *n == self.next);
+
+    fn lookup(slots: &[Slot], n: u64) -> Option<&repair::Block> {
+        slots[n as usize % HISTORY]
+            .as_ref()
+            .filter(|(id, _)| *id == n)
+            .map(|(_, data)| data)
+    }
+
+    fn recover(&self, n: u64) -> Option<repair::Block> {
+        let parity = Self::lookup(&self.parity, n & !2)?;
+        let other = Self::lookup(&self.data, n ^ 2)?;
+        Some(repair::xor(parity, other))
+    }
+
+    fn commit(&mut self, pcm: Option<&repair::Block>, repaired: bool) {
         self.next += 1;
-        if packet.is_none() {
-            self.lost += 1;
-        }
+        let r = &self.ring;
         let w = r.write.load(Relaxed);
         if w.wrapping_sub(r.read.load(Acquire)) > SIZE - FRAMES {
+            self.lost += 1;
+            self.fade_in = true;
             return;
+        }
+        if pcm.is_none() {
+            self.lost += 1;
+        } else if repaired {
+            self.recovered += 1;
+        } else {
+            self.received += 1;
         }
         let tail = r.sample(w.wrapping_sub(1));
         for i in 0..FRAMES {
-            let frame = if let Some((_, data)) = &packet {
+            let frame = if let Some(data) = pcm {
                 let p = i as usize * 4;
-                u32::from_le_bytes(data[p..p + 4].try_into().unwrap())
+                let frame = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+                if self.fade_in && i < 48 {
+                    scale_stereo(
+                        [frame as i16 as f32, (frame >> 16) as i16 as f32],
+                        (i + 1) as f32 / 48.,
+                    )
+                } else {
+                    frame
+                }
             } else {
-                let fade = 1. - (i + 1) as f32 / FRAMES as f32;
-                (tail[0] * fade) as i16 as u16 as u32 | (((tail[1] * fade) as i16 as u32) << 16)
+                scale_stereo(tail, 1. - (i + 1) as f32 / FRAMES as f32)
             };
             r.samples[(w.wrapping_add(i) % SIZE) as usize].store(frame, Relaxed);
         }
+        self.fade_in = pcm.is_none();
         r.write.store(w.wrapping_add(FRAMES), Release);
     }
-    pub fn push(&mut self, n: u64, pcm: &[u8]) {
-        if n < self.next || n > u64::MAX - 8 || pcm.len() != PCM {
+
+    fn window(&self) -> u64 {
+        // Leave headroom for the output callback in each playback profile.
+        match self.ring.app.mode.load(Relaxed) {
+            0 => 3,
+            1 => 5,
+            _ => 12,
+        }
+    }
+
+    fn drain(&mut self, expire: bool) {
+        while self.next < self.end {
+            if let Some(data) = Self::lookup(&self.data, self.next).copied() {
+                self.commit(Some(&data), false);
+            } else if let Some(pcm) = self.recover(self.next) {
+                self.commit(Some(&pcm), true);
+            } else if expire || self.end - self.next > self.window() {
+                self.commit(None, false);
+            } else {
+                self.waiting.get_or_insert_with(Instant::now);
+                return;
+            }
+        }
+        self.waiting = None;
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    // Do not strand the end of a clip when WASAPI stops producing packets.
+    pub fn expire(&mut self) {
+        if let Some(start) = self.waiting
+            && start.elapsed() >= Duration::from_millis(self.window() * 5)
+        {
+            self.drain(true);
+        }
+    }
+
+    pub fn push(&mut self, id: u64, pcm: &[u8]) {
+        let parity = id & repair::REPAIR != 0;
+        let n = id & !repair::REPAIR;
+        if pcm.len() != PCM || (parity && n & 2 != 0) {
             return;
         }
-        if n - self.next > 32 {
-            self.lost += n - self.next;
-            self.next = n;
-            self.pending.fill(None);
+        let last = if parity { n + 2 } else { n };
+        if last < self.next {
+            return;
         }
-        while n - self.next >= 4 {
-            self.commit()
+        if last - self.next > 32 {
+            // Bounded work even after a long Wi-Fi outage. Account for queued
+            // data before skipping the rest of the gap.
+            self.drain(true);
+            self.lost += last - self.next;
+            self.next = last;
+            self.fade_in = true;
         }
-        let slot = &mut self.pending[n as usize % 4];
-        if slot.is_some() {
+        let slots = if parity {
+            &mut self.parity
+        } else {
+            &mut self.data
+        };
+        let slot = &mut slots[n as usize % HISTORY];
+        if slot.as_ref().is_some_and(|(seq, _)| *seq >= n) {
             return;
         }
         *slot = Some((n, pcm.try_into().unwrap()));
-        self.received += 1;
-        // Allow two subsequent sequence numbers for reordering before concealment.
-        while self.pending[self.next as usize % 4].is_some() || n >= self.next + 2 {
-            self.commit();
-        }
+        self.end = self.end.max(last + 1);
+        self.drain(false);
     }
+}
+
+fn scale_stereo(samples: [f32; 2], gain: f32) -> u32 {
+    (samples[0] * gain) as i16 as u16 as u32 | (((samples[1] * gain) as i16 as u32) << 16)
 }
 
 #[derive(Default)]
@@ -181,5 +273,58 @@ impl Renderer {
         }
         ring.read.store(r, Release);
         ring.peak.store(peak.into(), Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_audio_after_two_consecutive_drops() {
+        for mode in 0..=2 {
+            for drop_at in 0..=3 {
+                let app = App::new(PathBuf::new());
+                app.mode.store(mode, Relaxed);
+                let ring = Ring::new(app);
+                let mut queue = Queue::new(ring.clone());
+                let mut encoder = repair::Encoder::new();
+                let mut expected = Vec::new();
+                for n in 0..16 {
+                    let pcm = std::array::from_fn(|i| (n * 71 + i as u64 * 29) as u8);
+                    expected.extend_from_slice(&pcm);
+                    if n != drop_at && n != drop_at + 1 {
+                        queue.push(n, &pcm);
+                    }
+                    if let Some((seq, bytes)) = encoder.push(n, &pcm, mode == 0) {
+                        queue.push(seq, &bytes);
+                    }
+                }
+                let actual: Vec<_> = ring
+                    .samples
+                    .iter()
+                    .take(ring.queued() as usize)
+                    .flat_map(|frame| frame.load(Relaxed).to_le_bytes())
+                    .collect();
+                assert_eq!((queue.received, queue.lost, queue.recovered), (14, 0, 2));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn timed_out_gap_releases_tail_and_smooths_return() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut queue = Queue::new(ring.clone());
+        queue.push(0, &[64; PCM]);
+        queue.push(2, &[64; PCM]);
+        assert!(queue.waiting());
+        queue.waiting = Some(Instant::now() - SECOND);
+        queue.expire();
+        assert!(!queue.waiting());
+        assert_eq!((queue.received, queue.lost, queue.recovered), (2, 1, 0));
+        assert_eq!(ring.sample(FRAMES * 2 - 1), [0., 0.]);
+        assert!(ring.sample(FRAMES * 2)[0] < 500.);
+        assert_eq!(ring.sample(FRAMES * 2 + 48), ring.sample(0));
     }
 }

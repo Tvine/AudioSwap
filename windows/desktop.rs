@@ -293,7 +293,10 @@ impl Canvas {
         } else if s.connected {
             self.label(&s.name, 44, 274, 390, 23, WHITE, false);
             self.label(
-                &format!("{}    /    Пинг {} мс    /    TLS 1.3", s.ip, s.rtt),
+                &format!(
+                    "{}   ·   Пинг {} мс   ·   Восстановлено {}",
+                    s.ip, s.rtt, s.recovered
+                ),
                 44,
                 308,
                 385,
@@ -301,16 +304,22 @@ impl Canvas {
                 MINT,
                 false,
             );
-            let percent = 100. * s.lost as f64 / (s.received.saturating_add(s.lost).max(1)) as f64;
+            let missing = s.lost.saturating_add(s.recovered);
+            let per_packet = 100. / s.received.saturating_add(missing).max(1) as f64;
             let values = [
                 ["Игры", "Видео", "Музыка"][s.mode as usize].to_owned(),
                 format!("{} мс", s.buffer),
-                format!("{percent:.2} %"),
+                format!("{:.2} %", missing as f64 * per_packet),
+                format!("{:.2} %", s.lost as f64 * per_packet),
             ];
-            for i in 0..3 {
-                let x = 44 + i as i32 * 135;
-                self.label(["Режим", "Буфер", "Потери"][i], x, 347, 120, 14, DIM, false);
-                self.label(&values[i], x, 369, 120, 20, WHITE, false);
+            for (i, (label, value)) in ["Режим", "Буфер", "Потери до", "После"]
+                .iter()
+                .zip(values.iter())
+                .enumerate()
+            {
+                let x = 44 + i as i32 * 100;
+                self.label(label, x, 347, 99, 14, DIM, false);
+                self.label(value, x, 369, 99, 18, WHITE, false);
             }
         } else {
             self.label(
@@ -599,7 +608,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.1.1"),
+            w!("AudioSwap 0.1.2"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
