@@ -1,6 +1,8 @@
 use super::*;
+use anyhow::Context;
 use audio::{Queue, Ring};
 use rustls::{ClientConfig, RootCertStore};
+use std::io::ErrorKind;
 
 pub fn discover() -> Result<Vec<Peer>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -32,29 +34,116 @@ pub fn discover() -> Result<Vec<Peer>> {
     Ok(peers.into_values().collect())
 }
 
+// Keep platform errors and certificate contents out of the UI. A failure at
+// one stage does not imply that the preceding network checks failed.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum JoinIssue {
+    Address,
+    Subnet,
+    Refused,
+    Unreachable,
+    Permission,
+    Timeout,
+    Connect,
+    ServerHello,
+    Identity,
+    Tls,
+    Certificate,
+    Request,
+    Confirm,
+    Denied,
+    Storage,
+    AudioPort,
+}
+impl JoinIssue {
+    fn connect(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::ConnectionRefused => Self::Refused,
+            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => Self::Unreachable,
+            ErrorKind::PermissionDenied => Self::Permission,
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::Timeout,
+            _ => Self::Connect,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Address => "Проверьте формат IPv4. Пример — 192.168.1.10.",
+            Self::Subnet => "Адрес ПК вне локальной подсети телефона. Проверьте Wi-Fi и IP.",
+            Self::Refused => {
+                "ПК отказал в подключении. Запустите AudioSwap и проверьте статус «Доступен»."
+            }
+            Self::Unreachable => {
+                "Нет маршрута до ПК. Проверьте подключение к Wi-Fi и настройки VPN."
+            }
+            Self::Permission => {
+                "Android запретил подключение. Проверьте доступ приложения к локальной сети."
+            }
+            Self::Timeout => {
+                "ПК не ответил на TCP-порту 48531. Проверьте доступ AudioSwap в брандмауэре частной сети."
+            }
+            Self::Connect => {
+                "Не удалось открыть соединение с ПК. Проверьте адрес и повторите попытку."
+            }
+            Self::ServerHello => {
+                "ПК доступен, но не прислал сертификат. Проверьте, не подключён ли уже другой телефон."
+            }
+            Self::Identity => {
+                "Сертификат ПК изменился. Проверьте, что выбран нужный компьютер, и повторите поиск."
+            }
+            Self::Tls => {
+                "ПК доступен, но защищённое соединение прервалось. Обновите AudioSwap.exe до 0.1.1 или новее."
+            }
+            Self::Certificate => {
+                "Не удалось проверить сертификат ПК. Проверьте дату и время на обоих устройствах."
+            }
+            Self::Request => "ПК не ответил на запрос сопряжения. Перезапустите AudioSwap на ПК.",
+            Self::Confirm => "Нет ответа на подтверждение кода. Повторите подключение.",
+            Self::Denied => "ПК отклонил запрос или истекли 45 секунд на подтверждение.",
+            Self::Storage => {
+                "Не удалось сохранить сопряжение. Проверьте свободное место на телефоне."
+            }
+            Self::AudioPort => "Телефон не смог открыть UDP-порт для звука. Повторите подключение.",
+        }
+    }
+}
+impl std::fmt::Display for JoinIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for JoinIssue {}
+
 type Control = StreamOwned<ClientConnection, TcpStream>;
 fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, Session)> {
-    let ip = peer.ip.parse::<Ipv4Addr>()?;
-    ensure!(local(ip), "Нужен адрес ПК в этой локальной сети");
-    let mut socket = TcpStream::connect_timeout(&(ip, PORT).into(), 2 * SECOND)?;
+    let ip = peer.ip.parse::<Ipv4Addr>().context(JoinIssue::Address)?;
+    ensure!(local(ip), JoinIssue::Subnet);
+    let mut socket = TcpStream::connect_timeout(&(ip, PORT).into(), 4 * SECOND)
+        .map_err(|e| JoinIssue::connect(e.kind()))?;
     *app.socket.lock().unwrap() = Some(socket.try_clone()?);
     ensure!(app.running());
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(4 * SECOND))?;
     socket.set_write_timeout(Some(3 * SECOND))?;
     let mut size = [0; 2];
-    socket.read_exact(&mut size)?;
+    socket
+        .read_exact(&mut size)
+        .context(JoinIssue::ServerHello)?;
     let len = u16::from_be_bytes(size) as usize;
-    ensure!((128..=2048).contains(&len));
+    ensure!((128..=2048).contains(&len), JoinIssue::ServerHello);
     let mut der = vec![0; len];
-    socket.read_exact(&mut der)?;
+    socket
+        .read_exact(&mut der)
+        .context(JoinIssue::ServerHello)?;
     let id = hash(&der);
     ensure!(
         peer.fingerprint.is_empty() || peer.fingerprint == id,
-        "Сертификат ПК изменился"
+        JoinIssue::Identity
     );
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(der))?;
+    roots
+        .add(CertificateDer::from(der))
+        .context(JoinIssue::Certificate)?;
     let cfg = ClientConfig::builder_with_provider(tls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
@@ -64,22 +153,33 @@ fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, 
         socket,
     );
     while tls.conn.is_handshaking() {
-        tls.conn.complete_io(&mut tls.sock)?;
+        tls.conn.complete_io(&mut tls.sock).map_err(|e| {
+            if matches!(
+                e.get_ref()
+                    .and_then(|err| err.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(_))
+            ) {
+                JoinIssue::Certificate
+            } else {
+                JoinIssue::Tls
+            }
+        })?;
     }
     ensure!(
         tls.conn
             .peer_certificates()
             .and_then(|c| c.first())
-            .is_some_and(|c| hash(c.as_ref()) == id)
+            .is_some_and(|c| hash(c.as_ref()) == id),
+        JoinIssue::Identity
     );
     let session = Session::new(tls.conn.export_keying_material([0; 36], LABEL, None)?);
     let path = app.dir.join(format!("{id}.token"));
     let token = if path.exists() {
-        fs::read_to_string(&path)?
+        fs::read_to_string(&path).context(JoinIssue::Storage)?
     } else {
         hex::encode(random()?)
     };
-    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context(JoinIssue::AudioPort)?;
     udp.set_read_timeout(Some(Duration::from_millis(70)))?;
     send(
         &mut tls,
@@ -88,24 +188,25 @@ fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, 
             token: token.clone(),
             port: udp.local_addr()?.port(),
         },
-    )?;
-    let mut reply = receive(&mut tls)?;
+    )
+    .context(JoinIssue::Request)?;
+    let mut reply = receive(&mut tls).context(JoinIssue::Request)?;
     if matches!(reply, Reply::Compare) {
         app.set(|s| {
             s.code = session.code.clone();
             s.message = "Сверьте код на компьютере".into()
         });
         tls.sock.set_read_timeout(Some(48 * SECOND))?;
-        reply = receive(&mut tls)?;
+        reply = receive(&mut tls).context(JoinIssue::Confirm)?;
         tls.sock.set_read_timeout(Some(4 * SECOND))?;
     }
     if !matches!(reply, Reply::Ready) {
-        bail!("Подключение отклонено")
+        bail!(JoinIssue::Denied)
     }
     peer.fingerprint = id;
-    fs::create_dir_all(&app.dir)?;
+    fs::create_dir_all(&app.dir).context(JoinIssue::Storage)?;
     if !path.exists() {
-        settings(&path, token.as_bytes())?;
+        settings(&path, token.as_bytes()).context(JoinIssue::Storage)?;
     }
     app.set(|s| {
         s.connected = true;
@@ -231,18 +332,16 @@ pub fn run<P>(app: Arc<App>, mut peer: Peer, phone: &str, open: impl Fn(Arc<Ring
                 outage = Instant::now();
             }
             Err(err) => {
+                let issue = err
+                    .downcast_ref::<JoinIssue>()
+                    .copied()
+                    .unwrap_or(JoinIssue::Connect);
                 if !retry
                     || outage.elapsed() >= 120 * SECOND
                     || !app.status().code.is_empty()
-                    || err.to_string() == "Подключение отклонено"
+                    || issue == JoinIssue::Denied
                 {
-                    app.set(|s| {
-                        s.message = if !s.code.is_empty() {
-                            "Подключение отклонено или истекло время".into()
-                        } else {
-                            "Не удалось подключиться. Проверьте IP и сеть".into()
-                        }
-                    });
+                    app.set(|s| s.message = issue.to_string());
                     break;
                 }
                 attempts += 1;
@@ -274,4 +373,22 @@ pub fn run<P>(app: Arc<App>, mut peer: Peer, phone: &str, open: impl Fn(Arc<Ring
         s.peak = 0;
     });
     app.stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinguishes_unreachable_pc_from_pairing_failures() {
+        assert_eq!(
+            JoinIssue::connect(ErrorKind::ConnectionRefused),
+            JoinIssue::Refused
+        );
+        assert_eq!(JoinIssue::connect(ErrorKind::TimedOut), JoinIssue::Timeout);
+        assert_eq!(
+            JoinIssue::connect(ErrorKind::NetworkUnreachable),
+            JoinIssue::Unreachable
+        );
+        assert_ne!(JoinIssue::Tls.message(), JoinIssue::Timeout.message());
+    }
 }

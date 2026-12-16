@@ -129,6 +129,9 @@ fn pairing_and_audio() {
             phone.stop();
         }
         t.join().unwrap();
+        if attempt == 0 || attempt == 3 {
+            assert!(phone.status().message.contains("отклонил"));
+        }
         wait(|| pc.status().name.is_empty());
         if attempt == 2 {
             let hash = server.trusted().into_keys().next().unwrap();
