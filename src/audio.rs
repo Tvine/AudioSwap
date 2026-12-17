@@ -56,12 +56,13 @@ impl Ring {
     // The next callback consumes a whole burst at once. Even if the
     // ring holds only half a burst, it has until that next call to refill.
     // Leave 2 ms of material for the renderer’s end-of-buffer fade.
-    fn remaining(&self, now: Instant) -> Duration {
+    fn remaining(&self, now: Instant, ahead: u64) -> Duration {
         let age = self
             .micros(now)
             .wrapping_sub(self.rendered_us.load(Acquire));
         let burst = u64::from(self.burst.load(Relaxed).max(1));
-        let full = u64::from(self.queued().saturating_sub(96)) / burst;
+        let frames = u64::from(self.queued()) + ahead * u64::from(FRAMES);
+        let full = frames.saturating_sub(96) / burst;
         let due = (full + 1) * burst * 1000 / 48;
         Duration::from_micros(due.saturating_sub(u64::from(age)))
     }
@@ -76,6 +77,15 @@ impl Ring {
 const HISTORY: usize = 32;
 type Slot = Option<(u64, repair::Block)>;
 
+#[derive(Copy, Clone)]
+struct Gap {
+    seq: u64,
+    seen: Instant,
+    deadline: Instant,
+}
+
+pub(crate) type RetryBatch = Vec<(u64, Instant)>;
+
 pub struct Queue {
     ring: Arc<Ring>,
     next: u64,
@@ -83,7 +93,7 @@ pub struct Queue {
     // Keep committed originals long enough to reconstruct their partner.
     data: Box<[Slot]>,
     parity: Box<[Slot]>,
-    waiting: Option<Instant>,
+    gaps: [Option<Gap>; HISTORY],
     fade_in: bool,
     requested: [Option<u64>; HISTORY],
     adaptive: Adaptive,
@@ -103,7 +113,7 @@ impl Queue {
             end: 0,
             data: vec![None; HISTORY].into_boxed_slice(),
             parity: vec![None; HISTORY].into_boxed_slice(),
-            waiting: None,
+            gaps: [None; HISTORY],
             fade_in: false,
             requested: [None; HISTORY],
             adaptive: Adaptive::new(Instant::now()),
@@ -131,6 +141,7 @@ impl Queue {
 
     fn commit(&mut self, pcm: Option<&repair::Block>, repaired: bool) {
         let id = self.next;
+        self.gaps[id as usize % HISTORY] = None;
         self.next += 1;
         let r = &self.ring;
         let w = r.write.load(Relaxed);
@@ -163,7 +174,7 @@ impl Queue {
                 if self.fade_in && i < 48 {
                     scale_stereo(
                         [frame as i16 as f32, (frame >> 16) as i16 as f32],
-                        (i + 1) as f32 / 48.,
+                        smooth((i + 1) as f32 / 48.),
                     )
                 } else {
                     frame
@@ -173,7 +184,7 @@ impl Queue {
                     0
                 } else {
                     let sample = r.sample(w.wrapping_sub(period).wrapping_add(i % period));
-                    scale_stereo(sample, 1. - (i + 1) as f32 / FRAMES as f32)
+                    scale_stereo(sample, 1. - smooth((i + 1) as f32 / FRAMES as f32))
                 }
             };
             r.samples[(w.wrapping_add(i) % SIZE) as usize].store(frame, Relaxed);
@@ -192,25 +203,29 @@ impl Queue {
         }
     }
 
+    fn gap(&self, seq: u64) -> Option<Gap> {
+        self.gaps[seq as usize % HISTORY].filter(|g| g.seq == seq)
+    }
+
     fn drain(&mut self, expire: bool, now: Instant) {
         while self.next < self.end {
             if let Some(data) = Self::lookup(&self.data, self.next).copied() {
                 self.commit(Some(&data), false);
             } else if let Some(pcm) = self.recover(self.next) {
                 self.commit(Some(&pcm), true);
-            } else if expire || self.end - self.next > self.window() {
+            } else if expire
+                || self.end - self.next > self.window()
+                || self.gap(self.next).is_some_and(|g| g.deadline <= now)
+            {
                 self.commit(None, false);
             } else {
-                self.waiting.get_or_insert(now);
                 return;
             }
-            self.waiting = None;
         }
-        self.waiting = None;
     }
 
     pub fn waiting(&self) -> bool {
-        self.waiting.is_some()
+        self.next < self.end
     }
 
     pub fn diagnostics(&self, retry_enabled: bool) -> Diagnostics {
@@ -231,7 +246,7 @@ impl Queue {
         r.read.store(r.write.load(Acquire), Release);
         r.auto_ms.store(35, Relaxed);
         self.next = self.end;
-        self.waiting = None;
+        self.gaps.fill(None);
         self.fade_in = true;
         self.adaptive = Adaptive::new(Instant::now());
     }
@@ -253,56 +268,68 @@ impl Queue {
         r.auto_ms.store(self.adaptive.target, Relaxed);
         // Release a gap before the renderer runs out of material. Even when
         // playback is paused, release the tail after a bounded wait.
-        if let Some(start) = self.waiting {
-            let elapsed = now.saturating_duration_since(start);
-            let low = r.playing.load(Acquire) && r.remaining(now) <= Duration::from_millis(2);
-            if elapsed >= Duration::from_millis(self.window() * 5) {
-                self.drain(true, now);
-            } else if low && elapsed >= Duration::from_millis(1) {
-                // A later hole may still have time for its own repair.
+        if let Some(gap) = self.gap(self.next) {
+            let low = r.playing.load(Acquire) && r.remaining(now, 0) <= Duration::from_millis(2);
+            if low && now.saturating_duration_since(gap.seen) >= Duration::from_millis(1) {
                 self.commit(None, false);
-                self.waiting = None;
-                self.drain(false, now);
             }
+            // Expiry applies only to frames whose own deadline was reached.
+            self.drain(false, now);
         }
     }
 
-    // Absolute latest send time per request. A busy TLS channel must not
-    // cause stale requests to be sent once the audio deadline has passed.
-    pub(crate) fn retries(&mut self, now: Instant, rtt: u32) -> Vec<(u64, Instant)> {
+    pub(crate) fn retries(&self, now: Instant, rtt: u32) -> RetryBatch {
         let mut batch = Vec::new();
-        let Some(start) = self.waiting else {
-            return batch;
-        };
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed < Duration::from_millis(1) {
-            return batch;
-        }
         let r = &self.ring;
-        let wait_cap = Duration::from_millis(self.window() * 5).saturating_sub(elapsed);
-        let budget = if r.playing.load(Acquire) {
-            wait_cap.min(r.remaining(now))
-        } else {
-            wait_cap
-        };
         let cost = Duration::from_millis(u64::from(rtt.max(1)) + 2);
-        if budget <= cost {
-            return batch;
-        }
         for n in self.next..self.end {
-            let slot = n as usize % HISTORY;
-            if self.requested[slot] != Some(n)
-                && Self::lookup(&self.data, n).is_none()
-                && self.recover(n).is_none()
+            let Some(gap) = self.gap(n) else {
+                continue;
+            };
+            if self.requested[n as usize % HISTORY] == Some(n)
+                || r.sent[n as usize % HISTORY].load(Acquire) == n
+                || now.saturating_duration_since(gap.seen) < Duration::from_millis(1)
+                || Self::lookup(&self.data, n).is_some()
+                || self.recover(n).is_some()
             {
-                batch.push((n, now + (budget - cost)));
-                self.requested[slot] = Some(n);
+                continue;
+            }
+            let mut deadline = gap.deadline;
+            if r.playing.load(Acquire) {
+                deadline = deadline.min(now + r.remaining(now, n - self.next));
+            }
+            if now + cost < deadline {
+                batch.push((n, deadline - cost));
                 if batch.len() >= MAX_RETRIES {
                     break;
                 }
             }
         }
         batch
+    }
+
+    pub(crate) fn request_missing(
+        &mut self,
+        now: Instant,
+        rtt: u32,
+        wake: &std::sync::mpsc::SyncSender<RetryBatch>,
+    ) {
+        let batch = self.retries(now, rtt);
+        if batch.is_empty() {
+            return;
+        }
+        // Only reserve a retry when the TLS worker actually accepted it.
+        // On backpressure the next tick re-evaluates the remaining budget.
+        let mut ids = [0; MAX_RETRIES];
+        let count = batch.len();
+        for (dst, (seq, _)) in ids.iter_mut().zip(&batch) {
+            *dst = *seq;
+        }
+        if wake.try_send(batch).is_ok() {
+            for &seq in &ids[..count] {
+                self.requested[seq as usize % HISTORY] = Some(seq);
+            }
+        }
     }
 
     pub fn push(&mut self, id: u64, pcm: &[u8]) {
@@ -325,10 +352,21 @@ impl Queue {
             self.lost += last - self.next;
             self.adaptive.interrupt();
             self.next = last;
+            self.end = last;
             self.fade_in = true;
         }
         if !parity {
             self.adaptive.note(n, now);
+        }
+        // Each hole gets an independent deadline, spaced by 5 ms within a
+        // burst. A packet arriving later never restarts another hole's clock.
+        let missing_end = if parity { last + 1 } else { last };
+        for seq in self.end..missing_end {
+            self.gaps[seq as usize % HISTORY] = Some(Gap {
+                seq,
+                seen: now,
+                deadline: now + Duration::from_millis((self.window() + seq - self.end) * 5),
+            });
         }
         let slots = if parity {
             &mut self.parity
@@ -364,6 +402,11 @@ fn conceal_period(ring: &Ring, w: u32) -> u32 {
         }
     }
     best.1
+}
+
+// Zero slope at both ends reduces transients at a concealed gap.
+fn smooth(t: f32) -> f32 {
+    t * t * (3. - 2. * t)
 }
 
 fn scale_stereo(samples: [f32; 2], gain: f32) -> u32 {
@@ -451,7 +494,11 @@ impl Renderer {
         } else {
             1. + (self.average / 192000.).clamp(-0.003, 0.003)
         };
-        let volume = ring.app.volume.load(Relaxed).min(100) as f32 / 100.;
+        let volume = if ring.app.audible.load(Acquire) {
+            ring.app.volume.load(Relaxed).min(100) as f32 / 100.
+        } else {
+            0.
+        };
         let mut peak = 0;
         out.fill(0);
         for (i, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -547,8 +594,7 @@ mod tests {
         queue.push(0, &[64; PCM]);
         queue.push(2, &[64; PCM]);
         assert!(queue.waiting());
-        queue.waiting = Some(Instant::now() - SECOND);
-        queue.expire();
+        queue.tick(Instant::now() + SECOND);
         assert!(!queue.waiting());
         assert_eq!((queue.received, queue.lost, queue.recovered), (2, 1, 0));
         assert_eq!(ring.sample(FRAMES * 2 - 1), [0., 0.]);

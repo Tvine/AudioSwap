@@ -238,7 +238,7 @@ fn stream<P: Output>(
     let mut queue = Queue::new(ring.clone());
     let mut buf = [0; PACKET + 1];
     let rtt = std::sync::atomic::AtomicU32::new(8);
-    let (wake, requests) = std::sync::mpsc::sync_channel::<Vec<(u64, Instant)>>(2);
+    let (wake, requests) = std::sync::mpsc::sync_channel::<audio::RetryBatch>(2);
     thread::scope(|scope| {
         let ping = &rtt;
         let feedback = &ring;
@@ -310,10 +310,7 @@ fn stream<P: Output>(
                 let now = Instant::now();
                 queue.tick(now);
                 if retry_enabled && queue.waiting() {
-                    let batch = queue.retries(now, rtt.load(Relaxed));
-                    if !batch.is_empty() {
-                        let _ = wake.try_send(batch);
-                    }
+                    queue.request_missing(now, rtt.load(Relaxed), &wake);
                 }
                 if waiting != queue.waiting() {
                     waiting = queue.waiting();

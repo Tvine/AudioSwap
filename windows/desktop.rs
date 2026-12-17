@@ -14,34 +14,39 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         Media::Audio::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
 
-const INK: u32 = 0x19130b;
-const PANEL: u32 = 0x2b2215;
-const MINT: u32 = 0xd3f15c;
-const WHITE: u32 = 0xfbfaf2;
-const DIM: u32 = 0xc6baa4;
+const INK: u32 = 0;
+const PANEL: u32 = 0x101010;
+const RAISED: u32 = 0x1c1c1c;
+const LINE: u32 = 0x292929;
+const WHITE: u32 = 0xffffff;
+const DIM: u32 = 0x999999;
 const TRAY: u32 = WM_APP + 10;
-const W: i32 = 480;
-const H: i32 = 594;
+const W: i32 = 440;
+const H: i32 = 496;
+const STYLE: WINDOW_STYLE = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 struct Host {
     app: Arc<App>,
     server: Arc<Server>,
     task: Option<thread::JoinHandle<()>>,
     history: [i32; 64],
+    pc: String,
     ip: String,
     refresh: Instant,
     flash: Instant,
     next: Instant,
     clicks: u8,
     details: bool,
+    transition: Instant,
+    scene: (bool, bool, bool, bool),
     code: String,
 }
 impl Host {
@@ -50,6 +55,9 @@ impl Host {
             env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("Нет LOCALAPPDATA"))?,
         )
         .join("AudioSwap");
+        Self::at(dir)
+    }
+    fn at(dir: PathBuf) -> anyhow::Result<Self> {
         let app = App::new(dir);
         let name = env::var("COMPUTERNAME").unwrap_or("Windows".into());
         let server = Arc::new(Server::new(app.clone(), &name)?);
@@ -59,12 +67,15 @@ impl Host {
             server,
             task: None,
             history: [0; 64],
+            pc: name,
             ip: String::new(),
             refresh: now,
             flash: now,
             next: now,
             clicks: 0,
             details: false,
+            transition: now,
+            scene: (false, false, false, false),
             code: String::new(),
         })
     }
@@ -106,12 +117,18 @@ impl Host {
         if !s.connected {
             self.clicks = 0;
             self.details = false;
+            self.history.fill(0);
         }
         if self.clicks > 0 && now >= self.next {
             self.clicks -= 1;
             self.next = now + Duration::from_millis(1200);
             self.flash = now + Duration::from_millis(150);
             play_click();
+        }
+        let scene = (s.listening, s.connected, !s.code.is_empty(), self.details);
+        if scene != self.scene {
+            self.scene = scene;
+            self.transition = now;
         }
         let reveal = !s.code.is_empty() && self.code != s.code;
         self.code = s.code;
@@ -155,13 +172,40 @@ fn play_click() {
     }
 }
 
-struct Canvas(HDC);
+struct Canvas(HDC, i32);
 impl Canvas {
+    fn px(&self, n: i32) -> i32 {
+        (n * self.1 + W / 2) / W
+    }
+    fn logo(&self) {
+        unsafe {
+            let d = self.px(40);
+            DrawIconEx(
+                self.0,
+                self.px(20),
+                self.px(17),
+                sized_icon(d),
+                d,
+                d,
+                0,
+                null_mut(),
+                DI_NORMAL,
+            );
+        }
+    }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
         unsafe {
             let brush = CreateSolidBrush(color);
             let old = SelectObject(self.0, brush);
-            RoundRect(self.0, x, y, x + w, y + h, r, r);
+            RoundRect(
+                self.0,
+                self.px(x),
+                self.px(y),
+                self.px(x + w),
+                self.px(y + h),
+                self.px(r),
+                self.px(r),
+            );
             SelectObject(self.0, old);
             DeleteObject(brush);
         }
@@ -170,7 +214,7 @@ impl Canvas {
     fn label(&self, s: &str, x: i32, y: i32, w: i32, size: i32, color: u32, center: bool) {
         unsafe {
             let font = CreateFontW(
-                -size,
+                -self.px(size),
                 0,
                 0,
                 0,
@@ -188,10 +232,10 @@ impl Canvas {
             let old = SelectObject(self.0, font);
             SetTextColor(self.0, color);
             let mut r = RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + size + 10,
+                left: self.px(x),
+                top: self.px(y),
+                right: self.px(x + w),
+                bottom: self.px(y + size + 10),
             };
             DrawTextW(
                 self.0,
@@ -206,248 +250,232 @@ impl Canvas {
     }
     fn draw(&self, h: &Host) {
         let s = h.app.status();
-        let flash = h.flash > Instant::now();
         let pairing = !s.code.is_empty();
+        let flash = h.flash > Instant::now() && s.connected;
         self.rect(0, 0, W + 1, H + 1, 0, INK);
-        for (i, d) in [4, 9, 16, 11, 5].iter().enumerate() {
-            self.rect(26 + i as i32 * 8, 43 - d, 5, 2 * d, 5, MINT);
-        }
-        self.label("AudioSwap", 75, 24, 220, 27, WHITE, false);
-        self.rect(314, 24, 142, 38, 34, PANEL);
-        let badge = if s.connected {
+        self.logo();
+        self.label("AudioSwap", 66, 23, 205, 21, WHITE, false);
+        let status = if pairing {
+            "Сопряжение"
+        } else if s.connected {
             "В эфире"
         } else if s.listening {
             "Доступен"
         } else {
             "Выключен"
         };
-        self.label(
-            badge,
-            314,
-            32,
-            142,
-            15,
-            if s.listening { MINT } else { DIM },
-            true,
-        );
-        self.rect(24, 86, 432, 156, 34, if flash { MINT } else { PANEL });
-        self.label(
-            "СИСТЕМНЫЙ ЗВУК   /   48 кГц",
-            44,
-            104,
-            385,
-            13,
-            if flash { INK } else { DIM },
-            false,
-        );
-        self.label(
-            if s.source.is_empty() {
-                "Основной выход Windows"
-            } else {
-                &s.source
-            },
-            44,
-            126,
-            388,
-            19,
-            if flash { INK } else { WHITE },
-            false,
-        );
-        for (i, level) in h.history.iter().enumerate() {
-            let d = (*level).max(1);
-            self.rect(
-                49 + i as i32 * 6,
-                195 - d,
-                4,
-                d * 2 + 1,
-                4,
-                if flash { INK } else { MINT },
-            );
-        }
-        self.rect(24, 258, 432, 164, 34, PANEL);
-        if pairing {
-            self.label(
-                &format!("{}   /   {}", s.name, s.ip),
-                40,
-                276,
-                400,
-                17,
-                WHITE,
-                true,
-            );
-            self.label(
-                &format!("{}  {}", &s.code[..3], &s.code[3..]),
-                40,
-                305,
-                400,
-                40,
-                MINT,
-                true,
-            );
-            self.label(
-                "Подтверждайте только при совпадении кода",
-                40,
-                373,
-                400,
-                15,
-                DIM,
-                true,
-            );
-        } else if s.connected
-            && h.details
-            && let Some(d) = &s.diagnostics
-        {
-            let xor = s.recovered.saturating_sub(d.after_request);
-            let retry = if d.retry_enabled {
-                d.after_request.to_string()
-            } else {
-                "Выкл.".to_owned()
-            };
-            let rows = [
-                ("Колебания сети", format!("{} мс", d.jitter)),
-                ("Восстановлено XOR", xor.to_string()),
-                ("После запроса", retry),
-                ("Переполнения", d.overflows.to_string()),
-                ("Опустошения", d.underruns.to_string()),
-                ("Сбои Android", d.xruns.to_string()),
-            ];
-            for (i, (label, value)) in rows.iter().enumerate() {
-                let x = 44 + (i % 2) as i32 * 202;
-                let y = 269 + (i / 2) as i32 * 48;
-                self.label(label, x, y, 191, 14, DIM, false);
-                self.label(value, x, y + 18, 191, 17, MINT, false);
-            }
-        } else if s.connected {
-            self.label(&s.name, 44, 274, 390, 23, WHITE, false);
-            self.label(
-                &format!(
-                    "{}   ·   Пинг {} мс   ·   Восстановлено {}",
-                    s.ip, s.rtt, s.recovered
-                ),
-                44,
-                308,
-                385,
-                14,
-                MINT,
-                false,
-            );
-            let missing = s.lost.saturating_add(s.recovered);
-            let per_packet = 100. / s.received.saturating_add(missing).max(1) as f64;
-            let values = [
-                ["Игры", "Видео", "Музыка", "Авто"][s.mode as usize].to_owned(),
-                format!("{} мс", s.buffer),
-                format!("{:.3} %", missing as f64 * per_packet),
-                format!("{:.3} %", s.lost as f64 * per_packet),
-            ];
-            for (i, (label, value)) in ["Режим", "Буфер", "Потери до", "После"]
-                .iter()
-                .zip(values.iter())
-                .enumerate()
-            {
-                let x = 44 + i as i32 * 100;
-                self.label(label, x, 347, 99, 14, DIM, false);
-                self.label(value, x, 369, 99, 18, WHITE, false);
-            }
+        let dot = if s.connected { WHITE } else { DIM };
+        self.rect(312, 34, 7, 7, 7, dot);
+        self.label(status, 328, 26, 105, 14, dot, false);
+
+        if h.details && s.connected && !flash {
+            self.diagnostics(&s);
         } else {
-            self.label(
-                if s.listening {
-                    "Ожидаем телефон"
-                } else {
-                    "Передача отключена"
-                },
-                44,
-                279,
-                390,
-                23,
-                WHITE,
-                false,
-            );
-            self.label(
-                if s.listening {
-                    "Откройте AudioSwap на телефоне"
-                } else {
-                    "Нажмите «Запустить» для подключения"
-                },
-                44,
-                324,
-                390,
-                17,
-                DIM,
-                false,
-            );
-            let name = format!(
-                "Имя ПК   /   {}",
-                env::var("COMPUTERNAME").unwrap_or_default()
-            );
-            self.label(
-                if s.message.is_empty() {
-                    &name
-                } else {
-                    &s.message
-                },
-                44,
-                366,
-                390,
-                16,
-                MINT,
-                false,
-            );
-        }
-        self.rect(24, 442, 210, 54, 24, MINT);
-        self.rect(246, 442, 210, 54, 24, PANEL);
-        self.label(
-            if pairing {
-                "Код совпадает"
-            } else if s.listening {
-                "Остановить"
+            if flash {
+                self.rect(24, 78, W - 48, 178, 32, WHITE);
+            }
+            let fade =
+                (h.transition.elapsed().as_millis().min(180) as u32 * 127 / 180 + 128) * 0x010101;
+            let ink = if flash { INK } else { fade };
+            let dim = if flash { PANEL } else { DIM };
+            let kicker = if pairing {
+                "ПЕРВОЕ ПОДКЛЮЧЕНИЕ"
+            } else if s.connected {
+                "АУДИОВЫХОД"
             } else {
-                "Запустить"
-            },
-            24,
-            457,
-            210,
-            17,
-            INK,
-            true,
-        );
-        self.label(
+                "ЭТОТ КОМПЬЮТЕР"
+            };
+            self.label(kicker, 24, 90, W - 48, 12, dim, true);
+            let name = if pairing || s.connected {
+                &s.name
+            } else {
+                &h.pc
+            };
+            self.label(name, 24, 114, W - 48, 29, ink, true);
+            let hint = if pairing {
+                "Сверьте код на телефоне"
+            } else if s.connected && !s.source.is_empty() {
+                &s.source
+            } else if s.connected {
+                "Основной выход Windows"
+            } else if !s.message.is_empty() {
+                &s.message
+            } else if s.listening {
+                "Откройте AudioSwap на телефоне"
+            } else {
+                "Передача отключена"
+            };
+            self.label(hint, 24, 156, W - 48, 15, dim, true);
             if pairing {
+                self.label(
+                    &format!("{}  {}", &s.code[..3], &s.code[3..]),
+                    24,
+                    188,
+                    W - 48,
+                    39,
+                    WHITE,
+                    true,
+                );
+            } else if !s.connected {
+                self.label(
+                    if s.listening {
+                        "Ожидаем подключения"
+                    } else {
+                        "Запустите передачу для подключения"
+                    },
+                    24,
+                    205,
+                    W - 48,
+                    15,
+                    WHITE,
+                    true,
+                );
+            } else {
+                for (i, &height) in h.history.iter().enumerate() {
+                    let i = i as i32;
+                    let level = height.min(27);
+                    let shade = (255 - (i * 2 - 63).abs() * 3) as u32;
+                    self.rect(
+                        61 + i * 5,
+                        217 - level,
+                        3,
+                        level * 2 + 3,
+                        3,
+                        if flash { INK } else { shade * 0x010101 },
+                    );
+                }
+            }
+        }
+        let split = pairing || s.connected;
+        let main = if pairing {
+            "Код совпадает"
+        } else if s.listening {
+            "Остановить"
+        } else {
+            "Запустить"
+        };
+        self.button(24, if split { 190 } else { 392 }, main, true);
+        if split {
+            let secondary = if pairing {
                 "Отклонить"
             } else if h.clicks > 0 {
                 "Тест идёт…"
             } else {
                 "Тест синхронизации"
-            },
-            246,
-            458,
-            210,
-            16,
-            if pairing || s.connected { WHITE } else { DIM },
-            true,
-        );
-        self.label(&format!("IP    {}", h.ip), 18, 515, 444, 14, DIM, true);
-        if s.connected && s.diagnostics.is_some() {
-            self.label("Доверенные устройства   ›", 15, 552, 235, 15, MINT, true);
+            };
+            self.button(226, 190, secondary, false);
+        }
+
+        self.rect(24, 342, W - 48, 100, 32, PANEL);
+        self.rect(41, 392, W - 82, 1, 1, LINE);
+        self.label("Доверенные устройства", 44, 355, 322, 16, WHITE, false);
+        self.label("›", 374, 351, 26, 21, DIM, true);
+        if s.connected {
             self.label(
                 if h.details {
-                    "‹   К соединению"
+                    "К подключению"
                 } else {
-                    "Диагностика   ›"
+                    "Диагностика"
                 },
-                250,
-                552,
-                211,
-                15,
-                MINT,
+                44,
+                405,
+                300,
+                16,
+                WHITE,
+                false,
+            );
+            self.label(
+                if h.details { "‹" } else { "›" },
+                374,
+                401,
+                26,
+                21,
+                DIM,
                 true,
             );
         } else {
-            self.label("Доверенные устройства   ›", 24, 552, 432, 16, MINT, true);
+            self.label("Источник", 44, 406, 110, 15, DIM, false);
+            self.label("Системный звук Windows", 159, 406, 243, 15, WHITE, false);
+        }
+        let footer = if s.connected && !h.details {
+            let mode = ["Игры", "Видео", "Музыка", "Авто"][s.mode.min(3) as usize];
+            format!("Режим   ·   {mode}")
+        } else {
+            format!("IP компьютера    {}", h.ip)
+        };
+        self.label(&footer, 16, 458, W - 32, 14, DIM, true);
+    }
+    fn button(&self, x: i32, w: i32, text: &str, primary: bool) {
+        self.rect(x, 270, w, 52, 30, if primary { WHITE } else { RAISED });
+        self.label(
+            text,
+            x + 4,
+            285,
+            w - 8,
+            16,
+            if primary { INK } else { WHITE },
+            true,
+        );
+    }
+    fn diagnostics(&self, s: &State) {
+        let missing = s.lost.saturating_add(s.recovered);
+        let unit = 100. / s.received.saturating_add(missing).max(1) as f64;
+        let mode = ["Игры", "Видео", "Музыка", "Авто"][s.mode.min(3) as usize];
+        self.label(
+            &format!("{}   ·   {}   ·   48 кГц", s.ip, mode),
+            20,
+            66,
+            W - 40,
+            14,
+            DIM,
+            true,
+        );
+        let mut rows = vec![
+            ("Пинг", format!("{} мс", s.rtt)),
+            ("Буфер", format!("{} мс", s.buffer)),
+            ("Потери до", format!("{:.3} %", missing as f64 * unit)),
+            ("После", format!("{:.3} %", s.lost as f64 * unit)),
+        ];
+        if let Some(d) = &s.diagnostics {
+            rows.extend([
+                ("Колебания", format!("{} мс", d.jitter)),
+                (
+                    "XOR",
+                    s.recovered.saturating_sub(d.after_request).to_string(),
+                ),
+                (
+                    "По запросу",
+                    if d.retry_enabled {
+                        d.after_request.to_string()
+                    } else {
+                        "Выкл.".to_owned()
+                    },
+                ),
+                ("Переполнения", d.overflows.to_string()),
+                ("Опустошения", d.underruns.to_string()),
+                ("Сбои Android", d.xruns.to_string()),
+            ]);
+        } else {
+            rows.push(("Восстановлено", s.recovered.to_string()));
+        }
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let x = 26 + (i % 2) as i32 * 202;
+            let y = 99 + (i / 2) as i32 * 32;
+            self.label(label, x, y, 106, 14, DIM, false);
+            self.label(value, x + 106, y, 82, 14, WHITE, true);
         }
     }
 }
-unsafe fn icon() -> HICON {
-    LoadIconW(GetModuleHandleW(null_mut()), 1usize as _)
+
+unsafe fn sized_icon(size: i32) -> HICON {
+    LoadImageW(
+        GetModuleHandleW(null_mut()),
+        1usize as _,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_SHARED,
+    )
 }
 unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
     let mut info = NOTIFYICONDATAW {
@@ -456,7 +484,7 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
         uID: 1,
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
         uCallbackMessage: TRAY,
-        hIcon: icon(),
+        hIcon: sized_icon(GetSystemMetrics(SM_CXSMICON)),
         ..Default::default()
     };
     let tip = wide("AudioSwap");
@@ -537,11 +565,78 @@ unsafe fn menu(hwnd: HWND, devices: bool) {
         }
     }
 }
+// Use the same logical coordinates for GDI drawing and mouse actions.
+fn logical(n: i32, width: i32) -> i32 {
+    n * W / width.max(1)
+}
+
+unsafe fn dimensions(dpi: u32, point: POINT) -> (i32, i32) {
+    let mut frame = RECT::default();
+    AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, dpi);
+    let border = (frame.right - frame.left, frame.bottom - frame.top);
+    let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut w = (W * dpi as i32 + 48) / 96;
+    if GetMonitorInfoW(monitor, &mut info) != 0 {
+        let area = info.rcWork;
+        let max_width = area.right - area.left - border.0 - 16;
+        let max_height = area.bottom - area.top - border.1 - 16;
+        w = w.min(max_width).min(max_height * W / H).max(1);
+    }
+    (w + border.0, (w * H + W / 2) / W + border.1)
+}
+
+unsafe fn dark_caption(hwnd: HWND) {
+    let enabled = 1i32;
+    let ptr = (&enabled as *const i32).cast();
+    if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, ptr, 4) < 0 {
+        // Windows 10 before 20H1 used attribute 19.
+        DwmSetWindowAttribute(hwnd, 19, ptr, 4);
+    }
+    let black = INK;
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR as u32,
+        (&black as *const u32).cast(),
+        4,
+    );
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
+            dark_caption(hwnd);
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                ICON_SMALL as usize,
+                sized_icon(GetSystemMetrics(SM_CXSMICON)) as isize,
+            );
             tray(hwnd, NIM_ADD);
             SetTimer(hwnd, 1, 60, None);
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            let (w, h) = dimensions(
+                (wp & 0xffff) as u32,
+                POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+            );
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, null_mut(), 0);
         }
         WM_SIZE if wp == SIZE_MINIMIZED as usize => {
             ShowWindow(hwnd, SW_HIDE);
@@ -560,38 +655,38 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_LBUTTONUP => {
-            let x = (lp & 65535) as i32;
-            let y = ((lp >> 16) & 65535) as i32;
-            if (442..496).contains(&y) && ((24..234).contains(&x) || (246..456).contains(&x)) {
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            let x = logical(lp as i16 as i32, bounds.right);
+            let y = logical((lp >> 16) as i16 as i32, bounds.right);
+            if !(24..416).contains(&x) {
+                return 0;
+            }
+            if (270..322).contains(&y) {
                 with_host(|h| {
                     let s = h.app.status();
-                    let left = x < 240;
                     if !s.code.is_empty() {
-                        if s.code == h.code {
+                        if s.code == h.code && !(214..226).contains(&x) {
                             h.app
                                 .answer
-                                .store(if left { 1 } else { 2 }, Ordering::Release);
+                                .store(if x < 214 { 1 } else { 2 }, Ordering::Release);
                         }
-                    } else if left {
+                    } else if !s.connected || x < 214 {
                         h.toggle()
-                    } else if s.connected && h.clicks == 0 {
+                    } else if x >= 226 && h.clicks == 0 {
+                        h.details = false;
                         h.clicks = 3;
                         h.next = Instant::now() + Duration::from_millis(350);
                     }
                 });
-            } else if (535..591).contains(&y) {
-                let show_devices = with_host(|h| {
-                    let s = h.app.status();
-                    if x >= 250 && s.connected && s.diagnostics.is_some() {
+            } else if (342..392).contains(&y) {
+                menu(hwnd, true);
+            } else if (393..442).contains(&y) {
+                with_host(|h| {
+                    if h.app.status().connected {
                         h.details = !h.details;
-                        false
-                    } else {
-                        true
                     }
                 });
-                if show_devices {
-                    menu(hwnd, true);
-                }
             }
         }
         WM_ERASEBKGND => return 1,
@@ -599,12 +694,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
             let buffer = CreateCompatibleDC(dc);
-            let bitmap = CreateCompatibleBitmap(dc, W, H);
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            let (width, height) = (bounds.right.max(1), bounds.bottom.max(1));
+            let bitmap = CreateCompatibleBitmap(dc, width, height);
             let previous = SelectObject(buffer, bitmap);
             SetBkMode(buffer, TRANSPARENT as i32);
             SelectObject(buffer, GetStockObject(NULL_PEN));
-            with_host(|h| Canvas(buffer).draw(h));
-            BitBlt(dc, 0, 0, W, H, buffer, 0, 0, SRCCOPY);
+            with_host(|h| Canvas(buffer, width).draw(h));
+            BitBlt(dc, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
             SelectObject(buffer, previous);
             DeleteObject(bitmap);
             DeleteDC(buffer);
@@ -622,6 +720,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 pub fn run() {
     unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = w!("Tvine.AudioSwap");
         let existing = FindWindowW(class, null_mut());
         if !existing.is_null() {
@@ -647,28 +746,21 @@ pub fn run() {
             lpfnWndProc: Some(proc),
             hInstance: instance,
             lpszClassName: class,
-            hIcon: icon(),
+            hIcon: sized_icon(GetSystemMetrics(SM_CXICON)),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut bounds = RECT {
-            left: 0,
-            top: 0,
-            right: W,
-            bottom: H,
-        };
-        AdjustWindowRect(&mut bounds, style, 0);
+        let (width, height) = dimensions(GetDpiForSystem(), POINT { x: 0, y: 0 });
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.2.0"),
-            style,
+            w!("AudioSwap 0.3.0"),
+            STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            bounds.right - bounds.left,
-            bounds.bottom - bounds.top,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -683,5 +775,77 @@ pub fn run() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audioswap::Diagnostics;
+
+    #[test]
+    fn paint_every_state_and_check_scaled_controls() {
+        let path = env::temp_dir().join(format!("audioswap-ui-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let mut host = Host::at(path.clone()).unwrap();
+        host.pc = "Очень длинное имя компьютера ".repeat(4);
+        host.ip = "192.168.10.101".into();
+        unsafe {
+            let screen = GetDC(null_mut());
+            let buffer = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 2 * W, 2 * H);
+            let old = SelectObject(buffer, bitmap);
+            SetBkMode(buffer, TRANSPARENT as i32);
+            SelectObject(buffer, GetStockObject(NULL_PEN));
+            for scale in [100, 125, 150, 175, 200] {
+                let w = W * scale / 100;
+                let canvas = Canvas(buffer, w);
+                assert_eq!(logical(canvas.px(344), w), 344);
+                for scene in 0..7 {
+                    host.details = scene == 4;
+                    host.flash = Instant::now() + Duration::from_secs(u64::from(scene == 5));
+                    host.app.set(|s| {
+                        *s = State {
+                            name: "Samsung Galaxy S23 FE • длинное название телефона".into(),
+                            ip: "192.168.10.102".into(),
+                            source: "Динамики • High Definition Audio Device".into(),
+                            listening: (1..=5).contains(&scene),
+                            connected: (3..=5).contains(&scene),
+                            code: if scene == 2 {
+                                "419526".into()
+                            } else {
+                                String::new()
+                            },
+                            message: if scene == 6 {
+                                "Ошибка запуска. Проверьте порт 48531".into()
+                            } else {
+                                String::new()
+                            },
+                            diagnostics: Some(Diagnostics::default()),
+                            mode: 3,
+                            ..State::default()
+                        };
+                    });
+                    canvas.draw(&host);
+                    let pixel = |x, y| GetPixel(buffer, canvas.px(x), canvas.px(y));
+                    assert_eq!(pixel(5, 5), INK);
+                    assert_eq!(pixel(50, 296), WHITE);
+                    assert_eq!(
+                        pixel(220, 276),
+                        if (2..=5).contains(&scene) { INK } else { WHITE }
+                    );
+                    assert_eq!(pixel(33, 365), PANEL);
+                    if scene == 5 {
+                        assert_eq!(pixel(41, 97), WHITE);
+                    }
+                }
+            }
+            SelectObject(buffer, old);
+            DeleteObject(bitmap);
+            DeleteDC(buffer);
+            ReleaseDC(null_mut(), screen);
+        }
+        drop(host);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

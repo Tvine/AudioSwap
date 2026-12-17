@@ -82,6 +82,7 @@ pub struct App {
     pub answer: AtomicU8,
     pub mode: AtomicU8,
     pub volume: AtomicU8,
+    audible: AtomicBool,
 }
 
 impl App {
@@ -94,8 +95,22 @@ impl App {
             answer: AtomicU8::new(0),
             mode: AtomicU8::new(AUTO),
             volume: AtomicU8::new(90),
+            audible: AtomicBool::new(true),
         })
     }
+    // AudioManager focus callbacks are independent of the UI polling rate
+    // and never overwrite the volume chosen by the listener.
+    #[cfg(any(target_os = "android", test))]
+    fn focus_change(&self, event: i32) {
+        match event {
+            1 => self.audible.store(true, Release), // AUDIOFOCUS_GAIN
+            -1 | -2 => self.audible.store(false, Release), // LOSS, LOSS_TRANSIENT
+            // CAN_DUCK does not require a pause. Do not lift an existing
+            // interruption (e.g. a call) when another notification arrives.
+            _ => {}
+        }
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Release);
         if let Some(tcp) = self.socket.lock().unwrap().take() {

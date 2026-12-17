@@ -182,7 +182,7 @@ pub extern "system" fn Java_dev_tvine_audioswap_Native_start(
     let Ok((app, peer, phone)) = parse() else {
         return 0;
     };
-    app.volume.store(0, Relaxed); // muted until the service obtains media focus
+    app.focus_change(-2); // muted until the service obtains media focus
     let mut slot = ACTIVE.lock().unwrap();
     if let Some(old) = slot.replace(app.clone()) {
         old.stop();
@@ -196,6 +196,13 @@ pub extern "system" fn Java_dev_tvine_audioswap_Native_stop(_: JNIEnv, _: JObjec
         a.stop();
     }
 }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tvine_audioswap_Native_focus(_: JNIEnv, _: JObject, event: jint) {
+    if let Some(app) = ACTIVE.lock().unwrap().as_ref() {
+        app.focus_change(event);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_tvine_audioswap_Native_status(
     env: JNIEnv,

@@ -267,10 +267,10 @@ fn retry_deadline_duplicate_and_late_delivery() {
     assert!(q.retries(t + ms, 40).is_empty()); // no useful time for a round trip
     let requests = q.retries(t + ms, 5);
     assert_eq!(requests.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2]);
-    assert!(q.retries(t + 2 * ms, 5).is_empty());
     for &(id, _) in &requests {
         ring.mark_requested(id);
     }
+    assert!(q.retries(t + 2 * ms, 5).is_empty());
     for id in [2, 2, 1, 1] {
         q.push_at(id, &signal(id), t + 6 * ms);
     }
@@ -432,4 +432,79 @@ fn simulated_udp_and_deadline_retries() {
             }
         }
     }
+}
+
+#[test]
+fn retry_queue_backpressure_does_not_spend_a_request() {
+    let (wake, read) = std::sync::mpsc::sync_channel(1);
+    let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
+    let t = Instant::now();
+    let ms = Duration::from_millis(1);
+    q.push_at(1, &signal(1), t);
+    wake.send(Vec::new()).unwrap();
+    q.request_missing(t + ms, 5, &wake);
+    assert!(read.recv().unwrap().is_empty());
+    q.request_missing(t + 2 * ms, 5, &wake);
+    assert_eq!(read.try_recv().unwrap()[0].0, 0);
+    q.request_missing(t + 3 * ms, 5, &wake);
+    assert!(read.try_recv().is_err());
+}
+
+#[test]
+fn later_holes_keep_their_own_deadlines() {
+    let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
+    let t = Instant::now();
+    let ms = Duration::from_millis(1);
+    q.push_at(2, &signal(2), t);
+    q.push_at(4, &signal(4), t + 20 * ms);
+    q.tick(t + 36 * ms);
+    assert_eq!(q.lost, 1);
+    assert_eq!(q.retries(t + 36 * ms, 5)[0].0, 3);
+    q.push_at(1, &signal(1), t + 37 * ms);
+    q.push_at(3, &signal(3), t + 48 * ms);
+    assert_eq!((q.lost, q.received, q.waiting()), (1, 4, false));
+}
+
+#[test]
+fn notification_focus_keeps_volume_and_respects_interruptions() {
+    let app = App::new(PathBuf::new());
+    let ring = Ring::new(app.clone());
+    let mut q = Queue::new(ring.clone());
+    let mut render = Renderer::default();
+    let mut out = [0; 480];
+    app.volume.store(69, Relaxed);
+    for seq in 0..8 {
+        q.push(seq, &[40; PCM]);
+    }
+    let mut seq = 8;
+    let mut play = |out: &mut [i16]| {
+        q.push(seq, &[40; PCM]);
+        seq += 1;
+        render.render(&ring, out);
+    };
+    for _ in 0..6 {
+        play(&mut out);
+    }
+    let level = out[479];
+    assert!(level > 6000);
+    for change in [-3, -3, 1, -3, 1] {
+        app.focus_change(change);
+        play(&mut out);
+        assert!(out.iter().all(|v| (*v - level).abs() <= 2));
+    }
+    app.focus_change(-2);
+    play(&mut out);
+    assert!(out[0] > out[478] && out[478] < 200);
+    app.focus_change(-3);
+    for _ in 0..4 {
+        play(&mut out);
+    }
+    assert_eq!(out, [0; 480]);
+    app.focus_change(1);
+    play(&mut out);
+    assert!(out[0] < 200 && out[478] > 6000);
+    assert_eq!(app.volume.load(Relaxed), 69);
+    assert_eq!((q.lost, q.diagnostics(true).underruns), (0, 0));
+    app.focus_change(-1);
+    assert!(!app.audible.load(Acquire));
 }
