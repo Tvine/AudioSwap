@@ -254,7 +254,7 @@ impl Server {
             {
                 let stat: Stats = receive(&mut tls)?;
                 let mode = stat.mode.min(if join.retry_v1 { AUTO } else { 2 });
-                early_repair.store(mode == 0 || (mode == AUTO && stat.buffer <= 25), Relaxed);
+                early_repair.store(repair::early(mode, stat.buffer), Relaxed);
                 if let Some(cache) = &history {
                     for &id in stat.retry.iter().take(MAX_RETRIES) {
                         let packet = cache.lock().unwrap().take(id, Instant::now());

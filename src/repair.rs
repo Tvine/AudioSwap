@@ -10,6 +10,13 @@ pub fn xor(a: &Block, b: &Block) -> Block {
     std::array::from_fn(|i| a[i] ^ b[i])
 }
 
+// A deferred repair costs another WASAPI batch. Send early for short
+// playout deadlines, interleave across batches when there is headroom.
+#[cfg(not(target_os = "android"))]
+pub fn early(mode: u8, buffer_ms: u32) -> bool {
+    mode == 0 || (mode == crate::AUTO && buffer_ms <= 45)
+}
+
 #[cfg(not(target_os = "android"))]
 pub struct Encoder {
     first: [Block; 2],

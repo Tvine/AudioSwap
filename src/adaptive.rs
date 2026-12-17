@@ -56,7 +56,7 @@ impl Adaptive {
         self.interrupted = true;
     }
 
-    pub fn update(&mut self, now: Instant) {
+    pub fn update(&mut self, now: Instant, floor: u32) {
         if now.saturating_duration_since(self.check) < STEP {
             return;
         }
@@ -82,7 +82,7 @@ impl Adaptive {
             let index = (lags.len() - 1) * 99 / 100;
             self.jitter = *lags.select_nth_unstable(index).1;
         }
-        let needed = (25 + self.jitter.saturating_sub(1).div_ceil(5) * 5).min(65);
+        let needed = (floor + self.jitter.saturating_sub(1).div_ceil(5) * 5).min(65);
         if self.interrupted || self.target < needed {
             self.target = (self.target + 5).min(65);
             self.stable = now;

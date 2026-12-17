@@ -311,7 +311,7 @@ fn jitter_burst_then_stable_auto() {
         let batch = if (4400..6000).contains(&n) { 10 } else { 2 };
         let time = start + Duration::from_millis(n / batch * batch * 5);
         ctl.note(n, time);
-        ctl.update(time);
+        ctl.update(time, 25);
         assert!(ctl.target.abs_diff(last) <= 5 && (25..=65).contains(&ctl.target));
         last = ctl.target;
         if n == 4300 {
@@ -328,7 +328,14 @@ fn jitter_burst_then_stable_auto() {
 fn simulated_udp_and_deadline_retries() {
     use std::collections::VecDeque;
     const COUNT: u64 = 100_000;
-    for rate in [1u64, 3, 5] {
+    for (rate, period, seed) in [
+        (1u64, 5u64, 0u64),
+        (3, 5, 0),
+        (5, 5, 0),
+        (1, 10, 7),
+        (1, 12, 8),
+        (1, 20, 11),
+    ] {
         let mut baseline = 0;
         for retry in [false, true] {
             let ring = Ring::new(App::new(PathBuf::new()));
@@ -344,13 +351,14 @@ fn simulated_udp_and_deadline_retries() {
             // Independent, repeatable loss for each packet kind, even when
             // repair timing or the number of retries changes.
             let drop_packet = |id: u64, stream: u64| {
-                let mut x = id ^ stream.wrapping_mul(0x9e3779b97f4a7c15);
+                let mut x =
+                    seed.wrapping_mul(123456789) ^ id ^ stream.wrapping_mul(0x9e3779b97f4a7c15);
                 x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
                 x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
                 (x ^ (x >> 31)) % 100 < rate
             };
             let mut dropped = 0;
-            let mut out = [0; 480];
+            let mut out = vec![0i16; period as usize * 96];
             let start = Instant::now();
             let mut requests = 0;
             for ms in 0..COUNT * 5 + 80 {
@@ -366,9 +374,11 @@ fn simulated_udp_and_deadline_retries() {
                             let (seq, raw) = key.open(&mut data).unwrap();
                             queue.push_at(seq, raw, now);
                         }
-                        if let Some((seq, xor)) =
-                            encoder.push(id, &frame, retry && ring.target.load(Relaxed) <= 25)
-                        {
+                        if let Some((seq, xor)) = encoder.push(
+                            id,
+                            &frame,
+                            repair::early(ring.app.mode.load(Relaxed), ring.target.load(Relaxed)),
+                        ) {
                             let mut wire = key.seal(seq, &xor);
                             if drop_packet(seq, 2) {
                                 continue;
@@ -397,12 +407,12 @@ fn simulated_udp_and_deadline_retries() {
                         }
                     }
                 }
-                if ms % 5 == 0 {
+                if ms % period == 0 {
                     render.render_at(&ring, &mut out, now);
                 }
             }
             println!(
-                "drop={rate}% retry={retry} original_drops={dropped} requests={requests} after_request={} xor={} remaining={} overflows={} underruns={}",
+                "burst_ms={period} drop={rate}% retry={retry} original_drops={dropped} requests={requests} after_request={} xor={} remaining={} overflows={} underruns={}",
                 queue.after_request,
                 queue.recovered - queue.after_request,
                 queue.lost,
@@ -415,6 +425,7 @@ fn simulated_udp_and_deadline_retries() {
                 assert!(queue.after_request > 0 && queue.lost < baseline);
                 if rate == 1 {
                     assert!(queue.lost < 10);
+                    assert_eq!(queue.diagnostics(true).underruns, 0);
                 }
             } else {
                 baseline = queue.lost;

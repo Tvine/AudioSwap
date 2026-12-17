@@ -53,15 +53,17 @@ impl Ring {
         now.saturating_duration_since(self.origin).as_micros() as u32
     }
 
-    // Only the elapsed part of the current output burst is spent. The read
-    // index already excludes frames supplied to the last callback.
+    // The next callback consumes a whole burst at once. Even if the
+    // ring holds only half a burst, it has until that next call to refill.
+    // Leave 2 ms of material for the renderer’s end-of-buffer fade.
     fn remaining(&self, now: Instant) -> Duration {
         let age = self
             .micros(now)
             .wrapping_sub(self.rendered_us.load(Acquire));
-        let elapsed = (u64::from(age) * 48 / 1000).min(u64::from(self.burst.load(Relaxed)));
-        let frames = self.queued().saturating_sub(elapsed as u32);
-        Duration::from_micros(u64::from(frames) * 1000 / 48)
+        let burst = u64::from(self.burst.load(Relaxed).max(1));
+        let full = u64::from(self.queued().saturating_sub(96)) / burst;
+        let due = (full + 1) * burst * 1000 / 48;
+        Duration::from_micros(due.saturating_sub(u64::from(age)))
     }
 
     pub fn queued(&self) -> u32 {
@@ -245,7 +247,9 @@ impl Queue {
             self.last_underruns = underruns;
             self.adaptive.interrupt();
         }
-        self.adaptive.update(now);
+        let burst_ms = r.burst.load(Relaxed).div_ceil(48);
+        let floor = (20 + 5 * burst_ms.div_ceil(5)).clamp(25, 65);
+        self.adaptive.update(now, floor);
         r.auto_ms.store(self.adaptive.target, Relaxed);
         // Release a gap before the renderer runs out of material. Even when
         // playback is paused, release the tail after a bounded wait.
@@ -427,7 +431,14 @@ impl Renderer {
         if !self.playing && w.wrapping_sub(r) > 1 {
             self.prefill_frames += (out.len() / 2) as u32;
         }
-        if !self.playing && (w.wrapping_sub(r) >= target || self.prefill_frames >= target) {
+        // The current callback has not played yet. Counting its duration
+        // too early can start a large Bluetooth burst short of audio.
+        let elapsed = if mode == AUTO {
+            self.prefill_frames.saturating_sub(count)
+        } else {
+            self.prefill_frames
+        };
+        if !self.playing && (w.wrapping_sub(r) >= target || elapsed >= target) {
             self.prefill_frames = 0;
             self.playing = true;
             self.average = 0.;
