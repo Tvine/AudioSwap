@@ -22,17 +22,18 @@ fn rejects_modified_packets_and_wrong_session() {
 #[test]
 fn reorder_loss_and_replay() {
     let ring = Ring::new(App::new(PathBuf::new()));
+    ring.app.mode.store(1, Relaxed); // Legacy Video reorder window.
     let mut queue = Queue::new(ring.clone());
-    for seq in [1, 0, 1, 3, 4, 2, 5, 6] {
+    for seq in [1, 0, 1, 3, 4, 5, 6, 2, 8, 9, 10, 11, 12, 7] {
         queue.push(seq, &[1; PCM]);
     }
-    assert_eq!((queue.received, queue.lost), (6, 1));
-    assert_eq!(ring.queued(), 7 * 240);
+    assert_eq!((queue.received, queue.lost), (12, 1));
+    assert_eq!(ring.queued(), 13 * 240);
     let mut renderer = Renderer::default();
     let mut out = [0; 480];
     renderer.render(&ring, &mut out);
     assert_ne!(out, [0; 480]);
-    for _ in 0..10 {
+    for _ in 0..16 {
         renderer.render(&ring, &mut out)
     }
     assert_eq!(out, [0; 480]);
@@ -46,8 +47,11 @@ fn clock_drift_30_minutes() {
     let mut queue = Queue::new(ring.clone());
     let mut renderer = Renderer::default();
     let mut out = [0; 482];
+    let start = Instant::now();
     for n in 0..360000 {
-        queue.push(n, &[20; PCM]);
+        let now = start + Duration::from_millis(n * 5);
+        queue.push_at(n, &[20; PCM], now);
+        queue.tick(now);
         // Receiver first faster, then slower by about 200 ppm.
         let count = if n % 20 != 0 {
             480
@@ -56,11 +60,13 @@ fn clock_drift_30_minutes() {
         } else {
             478
         };
-        renderer.render(&ring, &mut out[..count]);
+        renderer.render_at(&ring, &mut out[..count], now);
         if n > 100 {
             assert!((600..3000).contains(&ring.queued()));
         }
     }
+    assert_eq!(ring.target.load(Relaxed), 25);
+    assert_eq!(queue.diagnostics(true).underruns, 0);
     for (mode, ms) in [(0, 15), (2, 105), (1, 35)] {
         ring.app.mode.store(mode, Relaxed);
         renderer.render(&ring, &mut out);
@@ -113,6 +119,7 @@ fn pairing_and_audio() {
         if attempt == 1 || attempt == 2 {
             wait(|| phone.status().received >= 10);
             assert_eq!(phone.status().lost, 0);
+            assert!(phone.status().diagnostics.unwrap().retry_enabled);
             assert!(pc.status().connected);
             if attempt == 2 {
                 pc.socket
@@ -162,4 +169,342 @@ fn short_sound_after_silence() {
     assert_ne!(out, [0; 480]);
     renderer.render(&ring, &mut out);
     assert_eq!(out, [0; 480]);
+}
+
+fn signal(seq: u64) -> [u8; PCM] {
+    std::array::from_fn(|i| (seq.wrapping_mul(97) ^ (i as u64).wrapping_mul(73)) as u8)
+}
+
+#[test]
+fn one_percent_single_packet_loss() {
+    // Drop exactly 100 of 10,000 audio packets, rotating the position in each group.
+    // Use real encrypted datagrams, deliver in WASAPI-sized batches and render between them.
+    for mode in 0..=2 {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        ring.app.mode.store(mode, Relaxed);
+        let mut queue = Queue::new(ring.clone());
+        let mut renderer = Renderer::default();
+        let mut encoder = repair::Encoder::new();
+        let mut out = [0; 480];
+        let key = Session::new([41 + mode; 36]);
+        let mut silent = 0;
+        for n in 0..10_000 {
+            let frame = signal(n);
+            let mut datagram = key.seal(n, &frame);
+            if n % 100 != 48 + (n / 100) % 4 {
+                let (id, pcm) = key.open(&mut datagram).unwrap();
+                queue.push(id, pcm);
+            }
+            if let Some((id, data)) = encoder.push(n, &frame, mode == 0) {
+                let mut wire = key.seal(id, &data);
+                let (seq, pcm) = key.open(&mut wire).unwrap();
+                queue.push(seq, pcm);
+            }
+            if n % 2 == 1 {
+                for _ in 0..2 {
+                    renderer.render(&ring, &mut out);
+                    if n >= 32 && out == [0; 480] {
+                        silent += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "mode={mode} received={} recovered={} lost={} silent_callbacks={silent}",
+            queue.received, queue.recovered, queue.lost
+        );
+        assert_eq!(
+            (queue.received, queue.recovered, queue.lost),
+            (9900, 100, 0)
+        );
+        assert_eq!(silent, 0);
+    }
+}
+
+#[test]
+fn unrecoverable_gap_is_counted_and_duplicate_parity_ignored() {
+    let ring = Ring::new(App::new(PathBuf::new()));
+    let mut q = Queue::new(ring);
+    let mut enc = repair::Encoder::new();
+    for n in 0..32 {
+        let block = signal(n);
+        if !matches!(n, 0 | 2 | 5 | 12 | 13) {
+            q.push(n, &block);
+        }
+        if let Some((id, pcm)) = enc.push(n, &block, false)
+            && id != (repair::REPAIR | 5)
+        {
+            q.push(id, &pcm);
+            q.push(id, &pcm);
+        }
+    }
+    assert_eq!((q.received, q.recovered, q.lost), (27, 2, 3));
+    q.push(0, &signal(0));
+    assert_eq!((q.received, q.recovered, q.lost), (27, 2, 3));
+}
+
+#[test]
+fn legacy_protocol_omits_repair_capability() {
+    let join: Join =
+        serde_json::from_str(r#"{"phone":"Android","port":48532,"token":"test"}"#).unwrap();
+    assert!(!join.xor_pairs && !join.retry_v1);
+    let stats: Stats =
+        serde_json::from_str(r#"{"mode":1,"received":10,"lost":2,"buffer":35,"rtt":4}"#).unwrap();
+    assert_eq!(stats.recovered, 0);
+    assert!(stats.diagnostics.is_none() && stats.retry.is_empty());
+}
+
+#[test]
+fn retry_deadline_duplicate_and_late_delivery() {
+    let ring = Ring::new(App::new(PathBuf::new()));
+    let mut q = Queue::new(ring.clone());
+    let t = Instant::now();
+    let ms = Duration::from_millis(1);
+    for id in [0, 3, 4] {
+        q.push_at(id, &signal(id), t);
+    }
+    assert!(q.retries(t, 5).is_empty()); // let a reordered burst settle
+    assert!(q.retries(t + ms, 40).is_empty()); // no useful time for a round trip
+    let requests = q.retries(t + ms, 5);
+    assert_eq!(requests.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2]);
+    for &(id, _) in &requests {
+        ring.mark_requested(id);
+    }
+    assert!(q.retries(t + 2 * ms, 5).is_empty());
+    for id in [2, 2, 1, 1] {
+        q.push_at(id, &signal(id), t + 6 * ms);
+    }
+    assert_eq!(
+        (q.received, q.recovered, q.after_request, q.lost),
+        (3, 2, 2, 0)
+    );
+    q.push_at(6, &signal(6), t + 10 * ms);
+    assert_eq!(q.retries(t + 11 * ms, 5).len(), 1);
+    q.tick(t + 50 * ms);
+    q.push_at(5, &signal(5), t + 51 * ms);
+    assert_eq!((q.received, q.lost, q.recovered), (4, 1, 2));
+    assert_eq!(ring.queued(), 7 * 240);
+    q.reset_output();
+    assert_eq!(ring.queued(), 0);
+    q.push_at(7, &signal(7), t + 52 * ms);
+    assert_eq!(ring.queued(), 240);
+}
+
+#[test]
+fn local_overflow_is_not_packet_loss() {
+    let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
+    for n in 0..100 {
+        q.push(n, &signal(n));
+    }
+    assert_eq!(q.lost, 0);
+    assert_eq!(q.received, 100);
+    assert_eq!(q.overflows, 32);
+}
+
+#[test]
+fn jitter_burst_then_stable_auto() {
+    let start = Instant::now();
+    let mut ctl = adaptive::Adaptive::new(start);
+    let mut last = 35u32;
+    for n in 0..24000 {
+        // Groups of 10 packets (50 ms stalls) in the middle of a clean link.
+        let batch = if (4400..6000).contains(&n) { 10 } else { 2 };
+        let time = start + Duration::from_millis(n / batch * batch * 5);
+        ctl.note(n, time);
+        ctl.update(time, 25);
+        assert!(ctl.target.abs_diff(last) <= 5 && (25..=65).contains(&ctl.target));
+        last = ctl.target;
+        if n == 4300 {
+            assert_eq!(last, 25);
+        }
+        if n == 5900 {
+            assert_eq!(last, 65);
+        }
+    }
+    assert_eq!(last, 25);
+}
+
+#[test]
+fn simulated_udp_and_deadline_retries() {
+    use std::collections::VecDeque;
+    const COUNT: u64 = 100_000;
+    for (rate, period, seed) in [
+        (1u64, 5u64, 0u64),
+        (3, 5, 0),
+        (5, 5, 0),
+        (1, 10, 7),
+        (1, 12, 8),
+        (1, 20, 11),
+    ] {
+        let mut baseline = 0;
+        for retry in [false, true] {
+            let ring = Ring::new(App::new(PathBuf::new()));
+            if !retry {
+                ring.app.mode.store(1, Relaxed);
+            }
+            let mut queue = Queue::new(ring.clone());
+            let mut render = Renderer::default();
+            let mut encoder = repair::Encoder::new();
+            let mut cache = history::History::new();
+            let mut delivery = VecDeque::new();
+            let key = Session::new([42; 36]);
+            // Independent, repeatable loss for each packet kind, even when
+            // repair timing or the number of retries changes.
+            let drop_packet = |id: u64, stream: u64| {
+                let mut x =
+                    seed.wrapping_mul(123456789) ^ id ^ stream.wrapping_mul(0x9e3779b97f4a7c15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+                (x ^ (x >> 31)) % 100 < rate
+            };
+            let mut dropped = 0;
+            let mut out = vec![0i16; period as usize * 96];
+            let start = Instant::now();
+            let mut requests = 0;
+            for ms in 0..COUNT * 5 + 80 {
+                let now = start + Duration::from_millis(ms);
+                if ms % 10 == 0 && ms < COUNT * 5 {
+                    for id in ms / 5..ms / 5 + 2 {
+                        let frame = signal(id);
+                        let mut data = key.seal(id, &frame);
+                        cache.insert(id, data, now);
+                        if drop_packet(id, 1) {
+                            dropped += 1;
+                        } else {
+                            let (seq, raw) = key.open(&mut data).unwrap();
+                            queue.push_at(seq, raw, now);
+                        }
+                        if let Some((seq, xor)) = encoder.push(
+                            id,
+                            &frame,
+                            repair::early(ring.app.mode.load(Relaxed), ring.target.load(Relaxed)),
+                        ) {
+                            let mut wire = key.seal(seq, &xor);
+                            if drop_packet(seq, 2) {
+                                continue;
+                            }
+                            let (id, pcm) = key.open(&mut wire).unwrap();
+                            queue.push_at(id, pcm, now);
+                        }
+                    }
+                }
+                while delivery.front().is_some_and(|(due, _)| *due <= ms) {
+                    let (_, mut wire): (u64, [u8; PACKET]) = delivery.pop_front().unwrap();
+                    let (id, pcm) = key.open(&mut wire).unwrap();
+                    queue.push_at(id, pcm, now);
+                }
+                queue.tick(now);
+                if retry && queue.waiting() {
+                    for (id, _) in queue.retries(now, 5) {
+                        ring.mark_requested(id);
+                        requests += 1;
+                        if let Some(wire) = cache.take(id, now) {
+                            // A separate deterministic stream of losses on the retry path
+                            // keeps primary and XOR drops identical in both runs.
+                            if !drop_packet(id, 3) {
+                                delivery.push_back((ms + 5, wire));
+                            }
+                        }
+                    }
+                }
+                if ms % period == 0 {
+                    render.render_at(&ring, &mut out, now);
+                }
+            }
+            println!(
+                "burst_ms={period} drop={rate}% retry={retry} original_drops={dropped} requests={requests} after_request={} xor={} remaining={} overflows={} underruns={}",
+                queue.after_request,
+                queue.recovered - queue.after_request,
+                queue.lost,
+                queue.overflows,
+                queue.diagnostics(retry).underruns
+            );
+            assert_eq!(queue.received + queue.lost + queue.recovered, COUNT);
+            assert_eq!(queue.overflows, 0);
+            if retry {
+                assert!(queue.after_request > 0 && queue.lost < baseline);
+                if rate == 1 {
+                    assert!(queue.lost < 10);
+                    assert_eq!(queue.diagnostics(true).underruns, 0);
+                }
+            } else {
+                baseline = queue.lost;
+            }
+        }
+    }
+}
+
+#[test]
+fn retry_queue_backpressure_does_not_spend_a_request() {
+    let (wake, read) = std::sync::mpsc::sync_channel(1);
+    let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
+    let t = Instant::now();
+    let ms = Duration::from_millis(1);
+    q.push_at(1, &signal(1), t);
+    wake.send(Vec::new()).unwrap();
+    q.request_missing(t + ms, 5, &wake);
+    assert!(read.recv().unwrap().is_empty());
+    q.request_missing(t + 2 * ms, 5, &wake);
+    assert_eq!(read.try_recv().unwrap()[0].0, 0);
+    q.request_missing(t + 3 * ms, 5, &wake);
+    assert!(read.try_recv().is_err());
+}
+
+#[test]
+fn later_holes_keep_their_own_deadlines() {
+    let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
+    let t = Instant::now();
+    let ms = Duration::from_millis(1);
+    q.push_at(2, &signal(2), t);
+    q.push_at(4, &signal(4), t + 20 * ms);
+    q.tick(t + 36 * ms);
+    assert_eq!(q.lost, 1);
+    assert_eq!(q.retries(t + 36 * ms, 5)[0].0, 3);
+    q.push_at(1, &signal(1), t + 37 * ms);
+    q.push_at(3, &signal(3), t + 48 * ms);
+    assert_eq!((q.lost, q.received, q.waiting()), (1, 4, false));
+}
+
+#[test]
+fn notification_focus_keeps_volume_and_respects_interruptions() {
+    let app = App::new(PathBuf::new());
+    let ring = Ring::new(app.clone());
+    let mut q = Queue::new(ring.clone());
+    let mut render = Renderer::default();
+    let mut out = [0; 480];
+    app.volume.store(69, Relaxed);
+    for seq in 0..8 {
+        q.push(seq, &[40; PCM]);
+    }
+    let mut seq = 8;
+    let mut play = |out: &mut [i16]| {
+        q.push(seq, &[40; PCM]);
+        seq += 1;
+        render.render(&ring, out);
+    };
+    for _ in 0..6 {
+        play(&mut out);
+    }
+    let level = out[479];
+    assert!(level > 6000);
+    for change in [-3, -3, 1, -3, 1] {
+        app.focus_change(change);
+        play(&mut out);
+        assert!(out.iter().all(|v| (*v - level).abs() <= 2));
+    }
+    app.focus_change(-2);
+    play(&mut out);
+    assert!(out[0] > out[478] && out[478] < 200);
+    app.focus_change(-3);
+    for _ in 0..4 {
+        play(&mut out);
+    }
+    assert_eq!(out, [0; 480]);
+    app.focus_change(1);
+    play(&mut out);
+    assert!(out[0] < 200 && out[478] > 6000);
+    assert_eq!(app.volume.load(Relaxed), 69);
+    assert_eq!((q.lost, q.diagnostics(true).underruns), (0, 0));
+    app.focus_change(-1);
+    assert!(!app.audible.load(Acquire));
 }

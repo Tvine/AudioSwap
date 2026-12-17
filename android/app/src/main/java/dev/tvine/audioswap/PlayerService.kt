@@ -16,20 +16,29 @@ internal object Native {
     external fun search(): String
     external fun start(folder: String, peer: String, phone: String): Boolean
     external fun status(mode: Int, gain: Int): String
+    external fun focus(event: Int)
     external fun stop()
 }
+
+internal const val AUTO = 3
+
+internal data class Diagnostics(
+    val jitter: Int, val afterRequest: Long, val overflows: Long,
+    val underruns: Long, val xruns: Long, val retry: Boolean
+)
 
 internal data class Link(
     val active: Boolean = false, val connected: Boolean = false, val message: String = "",
     val name: String = "", val ip: String = "", val code: String = "",
     val peak: Int = 0, val buffer: Int = 0, val rtt: Int = 0,
-    val received: Long = 0, val lost: Long = 0
+    val received: Long = 0, val lost: Long = 0, val recovered: Long = 0,
+    val diagnostics: Diagnostics? = null
 )
 
 internal object Controls {
     val state = MutableStateFlow(Link())
     var volume = 90
-    var mode = 1
+    var mode = AUTO
 
     fun connect(context: Context, peer: JSONObject) {
         state.value = Link(active = true, message = "Подключение…", name = peer.optString("name"), ip = peer.getString("ip"))
@@ -42,8 +51,7 @@ class PlayerService : Service() {
     private val audio by lazy { getSystemService(AudioManager::class.java) }
     private var cpu: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
-    private var focused = false
-    private var muted = false
+    private var focus: AudioFocusRequest? = null
     private var previous = ""
     private var renewAt = 0L
 
@@ -54,12 +62,33 @@ class PlayerService : Service() {
             renewAt = now + 8 * 60_000L
         }
     }
-    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-        .setOnAudioFocusChangeListener { change ->
-            muted = change != AudioManager.AUDIOFOCUS_GAIN
-            if (change == AudioManager.AUDIOFOCUS_LOSS) stopSelf()
-        }.build()
+    private fun acquireFocus(): Boolean {
+        lateinit var request: AudioFocusRequest
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            // Request callbacks instead of Android's automatic volume duck.
+            // The live stream can mix with a notification but must yield to calls.
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener({ change ->
+                if (focus === request) {
+                    Native.focus(change)
+                    if (change == AudioManager.AUDIOFOCUS_LOSS) stopSelf()
+                }
+            }, handler).build()
+        if (audio.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        focus = request
+        Native.focus(AudioManager.AUDIOFOCUS_GAIN)
+        return true
+    }
+
+    private fun releaseFocus() {
+        val current = focus ?: return
+        focus = null
+        Native.focus(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        audio.abandonAudioFocusRequest(current)
+    }
 
     override fun onBind(intent: Intent?) = null
     override fun onCreate() {
@@ -96,6 +125,7 @@ class PlayerService : Service() {
         if (wifi == null) wifi = applicationContext.getSystemService(WifiManager::class.java)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AudioSwap:WiFi")
             .apply { setReferenceCounted(false); acquire() }
+        releaseFocus()
         if (Native.start(noBackupFilesDir.absolutePath, peer, Build.MODEL)) handler.post(poll)
         else stopSelf()
         return START_NOT_STICKY
@@ -104,25 +134,22 @@ class PlayerService : Service() {
     private val poll = object : Runnable {
         override fun run() {
             keepAwake()
-            val result = JSONArray(Native.status(Controls.mode, if (muted || !focused) 0 else Controls.volume))
+            val result = JSONArray(Native.status(Controls.mode, Controls.volume))
             val v = result.getJSONObject(1)
             val state = Link(result.getBoolean(0), v.getBoolean("connected"), v.getString("message"),
                 v.getString("name"), v.getString("ip"), v.getString("code"), v.getInt("peak"),
-                v.getInt("buffer"), v.getInt("rtt"), v.getLong("received"), v.getLong("lost"))
+                v.getInt("buffer"), v.getInt("rtt"), v.getLong("received"), v.getLong("lost"),
+                v.getLong("recovered"), v.optJSONObject("diagnostics")?.let { d ->
+                    Diagnostics(d.getInt("jitter"), d.getLong("after_request"), d.getLong("overflows"),
+                        d.getLong("underruns"), d.getLong("xruns"), d.getBoolean("retry_enabled"))
+                })
             Controls.state.value = state
             if (!state.active) { stopSelf(); return }
-            if (!state.connected && focused) {
-                audio.abandonAudioFocusRequest(focus)
-                focused = false
-                muted = false
-            }
-            if (state.connected && !focused) {
-                focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-                if (!focused) {
-                    Controls.state.value = Link(message = "Другое приложение заняло аудиовыход")
-                    stopSelf()
-                    return
-                }
+            if (!state.connected) releaseFocus()
+            if (state.connected && focus == null && !acquireFocus()) {
+                Controls.state.value = Link(message = "Другое приложение заняло аудиовыход")
+                stopSelf()
+                return
             }
             val text = state.message + "  ·  " + state.name.ifBlank { state.ip }
             if (text != previous) {
@@ -135,8 +162,8 @@ class PlayerService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        releaseFocus()
         Native.stop()
-        if (focused) audio.abandonAudioFocusRequest(focus)
         wifi?.let { if (it.isHeld) it.release() }
         cpu?.let { if (it.isHeld) it.release() }
         if (Controls.state.value.active) Controls.state.value = Link()

@@ -1,4 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-<rect width="128" height="128" rx="32" fill="#101d24"/>
-<path stroke="#5cf1d3" stroke-width="9" stroke-linecap="round" fill="none" d="M28 58v12 M46 46v36 M64 30v68 M82 42v44 M100 54v20"/>
+  <title>AudioSwap</title>
+  <rect x="1" y="1" width="126" height="126" rx="32" fill="#000000" stroke="#292929" stroke-width="2"/>
+  <g transform="translate(14 14)">
+    <path fill="#FFFFFF" d="M5 86L39 16Q42 10 50 10Q58 10 61 16L95 86H76L50 27L24 86Z"/>
+    <path fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" stroke-linecap="round" d="M23 67H37L44 57L51 78L58 62L64 67H77"/>
+  </g>
 </svg>

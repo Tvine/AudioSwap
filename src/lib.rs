@@ -19,15 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod adaptive;
 #[cfg(target_os = "android")]
 mod android;
 pub mod audio;
 pub mod client;
 #[cfg(not(target_os = "android"))]
+mod history;
+mod repair;
+#[cfg(not(target_os = "android"))]
 pub mod server;
 
 pub const PORT: u16 = 48531;
 pub const PCM: usize = 960;
+pub const AUTO: u8 = 3;
+const MAX_RETRIES: usize = 8;
 const PACKET: usize = 8 + PCM + 16;
 const FIND: &[u8] = b"AudioSwap/1?";
 const SECOND: Duration = Duration::from_secs(1);
@@ -37,6 +43,16 @@ pub struct Peer {
     pub ip: String,
     pub name: String,
     pub fingerprint: String,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+pub struct Diagnostics {
+    pub jitter: u32,
+    pub after_request: u64,
+    pub overflows: u64,
+    pub underruns: u32,
+    pub xruns: u32,
+    pub retry_enabled: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
@@ -50,10 +66,12 @@ pub struct State {
     pub listening: bool,
     pub received: u64,
     pub lost: u64,
+    pub recovered: u64,
     pub buffer: u32,
     pub mode: u8,
     pub peak: u32,
     pub rtt: u32,
+    pub diagnostics: Option<Diagnostics>,
 }
 
 pub struct App {
@@ -64,6 +82,7 @@ pub struct App {
     pub answer: AtomicU8,
     pub mode: AtomicU8,
     pub volume: AtomicU8,
+    audible: AtomicBool,
 }
 
 impl App {
@@ -74,10 +93,24 @@ impl App {
             stopped: AtomicBool::new(false),
             socket: Mutex::new(None),
             answer: AtomicU8::new(0),
-            mode: AtomicU8::new(1),
+            mode: AtomicU8::new(AUTO),
             volume: AtomicU8::new(90),
+            audible: AtomicBool::new(true),
         })
     }
+    // AudioManager focus callbacks are independent of the UI polling rate
+    // and never overwrite the volume chosen by the listener.
+    #[cfg(any(target_os = "android", test))]
+    fn focus_change(&self, event: i32) {
+        match event {
+            1 => self.audible.store(true, Release), // AUDIOFOCUS_GAIN
+            -1 | -2 => self.audible.store(false, Release), // LOSS, LOSS_TRANSIENT
+            // CAN_DUCK does not require a pause. Do not lift an existing
+            // interruption (e.g. a call) when another notification arrives.
+            _ => {}
+        }
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Release);
         if let Some(tcp) = self.socket.lock().unwrap().take() {
@@ -160,12 +193,17 @@ struct Join {
     phone: String,
     token: String,
     port: u16,
+    #[serde(default)]
+    xor_pairs: bool,
+    #[serde(default)]
+    retry_v1: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Compare,
     Denied,
     Ready,
+    ReadyRetry,
     Pong,
 }
 #[derive(Serialize, Deserialize)]
@@ -173,8 +211,14 @@ struct Stats {
     mode: u8,
     received: u64,
     lost: u64,
+    #[serde(default)]
+    recovered: u64,
     buffer: u32,
     rtt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<Diagnostics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retry: Vec<u64>,
 }
 
 // Independent TLS 1.3 exporter bytes bind the displayed code and the UDP key
