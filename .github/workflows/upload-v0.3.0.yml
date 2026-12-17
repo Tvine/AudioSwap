@@ -1,0 +1,127 @@
+name: Verify AudioSwap 0.3.0 on Windows and Android
+on:
+  push:
+    branches: ['tmp/release-v0.3.0-486374414']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Tvine/AudioSwap'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run Rust pairing and audio tests on Windows
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\rc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          $env:PATH = "$($rc.DirectoryName);$env:PATH"
+          rustc --version
+          cargo test --locked --release --lib --bin AudioSwap
+      - name: Start the actual EXE and verify its listener and certificate response
+        shell: pwsh
+        run: |
+          if ((Get-FileHash release-assets/AudioSwap.exe).Hash -ne 'dbdfe43f1d0275f27cff7312c0a59db6efe9b2c9122f549f352fd3d997f568ec') { throw 'EXE hash mismatch' }
+          $app = Start-Process -FilePath "$PWD\release-assets\AudioSwap.exe" -PassThru
+          try {
+            for ($n=0; $n -lt 30; $n++) {
+              if ($app.HasExited) { throw 'Startup failed' }
+              $listener=Get-NetTCPConnection -State Listen -LocalPort 48531 -OwningProcess $app.Id -ErrorAction SilentlyContinue
+              if ($listener) { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if (!$listener) {throw 'No TCP listener'}
+            $localIp = (Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixLength -lt 32 } | Select-Object -First 1).IPAddress
+            $phone = [System.Net.Sockets.TcpClient]::new()
+            $phone.ReceiveTimeout = 4000
+            $phone.Connect($localIp,48531)
+            $stream = $phone.GetStream()
+            $length = $stream.ReadByte()*256 + $stream.ReadByte()
+            if ($length -lt 128 -or $length -gt 2048) {throw 'Bad preamble'}
+            $stream.ReadExactly([byte[]]::new($length),0,$length)
+            Start-Sleep -Milliseconds 250
+            if ($phone.Client.Poll(1000,[System.Net.Sockets.SelectMode]::SelectRead) -and $phone.Available -eq 0) {throw 'Socket closed before ClientHello'}
+            Write-Output 'App is listening and waiting for ClientHello'
+          } finally {
+            if ($phone) { $phone.Dispose() }
+            if (!$app.HasExited) { $app.Kill() }
+          }
+  upload:
+    needs: [verify, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Upload to the verified draft
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          echo 'dbdfe43f1d0275f27cff7312c0a59db6efe9b2c9122f549f352fd3d997f568ec  AudioSwap.exe' | sha256sum --check
+          echo '749da28933937e15d4070ec545d146ac30ba4f653aee9aeec1ab638d3c9a0e55  AudioSwap.apk' | sha256sum --check
+          gh api repos/Tvine/AudioSwap/releases/486374414 | jq -e '.draft and .tag_name == "v0.3.0" and .target_commitish == "1082a003049866c4efd0ef4539f1c5dca9ccf7b8" and (.assets | length == 0)'
+          gh release upload v0.3.0 -R Tvine/AudioSwap AudioSwap.apk AudioSwap.exe SHA256SUMS.txt
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the Android update and main controls on API 33
+        shell: bash
+        run: |
+          set -eu
+          echo '749da28933937e15d4070ec545d146ac30ba4f653aee9aeec1ab638d3c9a0e55  release-assets/AudioSwap.apk' | sha256sum --check
+          curl -fsSL --retry 3 'https://github.com/Tvine/AudioSwap/releases/download/v0.2.0/AudioSwap.apk' -o /tmp/old.apk
+          echo 'e444d242aecabbf203991d915311d734b883196a5c12b8c3b4571b8ab3d0fafa  /tmp/old.apk' | sha256sum --check
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          sudo chmod g+rw /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          img='system-images;android-33;google_apis;x86_64'
+          sdkmanager --install 'emulator' "$img" > /tmp/sdk.log || { tail -c 1000 /tmp/sdk.log; exit 1; }
+          echo no | avdmanager create avd -n test -k "$img" --device pixel_5
+          adb start-server
+          emulator -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -cores 2 -memory 3072 >/tmp/emulator.log 2>&1 &
+          trap 'tail -20 /tmp/emulator.log; adb logcat -d -b crash | tail -40; adb emu kill || true' EXIT
+          timeout 150 adb wait-for-device
+          for i in {1..120}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; then break; fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          adb shell wm dismiss-keyguard
+          adb install -g /tmp/old.apk
+          adb install -r -g release-assets/AudioSwap.apk
+          adb shell dumpsys package dev.tvine.audioswap | grep 'versionName=0.3.0'
+          adb shell am start -W -n dev.tvine.audioswap/.MainActivity
+          sleep 5
+          python3 - <<'PY'
+          import re, time, subprocess as sp, xml.etree.ElementTree as ET
+          def ui(need, tap=None):
+              for i in range(5):
+                  time.sleep(2)
+                  sp.run(['adb','shell','uiautomator','dump','/sdcard/view.xml'],check=True)
+                  data = sp.check_output(['adb','exec-out','cat','/sdcard/view.xml'])
+                  tree = ET.fromstring(data)
+                  nodes = {a.get('text'):a for a in tree.iter('node') if a.get('text')}
+                  print(list(nodes),flush=True)
+                  if set(need).issubset(nodes):
+                      if tap:
+                          l,t,r,b = map(int,re.findall(r'\d+',nodes[tap].get('bounds')))
+                          sp.run(['adb','shell','input','tap',str((l+r)//2),str((t+b)//2)],check=True)
+                      return
+              raise Exception('Missing UI elements: ' + str(set(need) - nodes.keys()))
+          ui(['AudioSwap','Громкость','Режим','Авто','Ввести IP компьютера'], 'Режим')
+          ui(['Режим передачи','Игры','Видео','Музыка','Авто','Закрыть'], 'Закрыть')
+          ui(['Ввести IP компьютера'], 'Ввести IP компьютера')
+          ui(['Адрес компьютера','Подключить','Отмена'], 'Отмена')
+          ui(['Громкость','Режим'])
+          PY

@@ -1,0 +1,2 @@
+dbdfe43f1d0275f27cff7312c0a59db6efe9b2c9122f549f352fd3d997f568ec  AudioSwap.exe
+749da28933937e15d4070ec545d146ac30ba4f653aee9aeec1ab638d3c9a0e55  AudioSwap.apk
