@@ -41,6 +41,7 @@ struct Host {
     flash: Instant,
     next: Instant,
     clicks: u8,
+    details: bool,
     code: String,
 }
 impl Host {
@@ -63,6 +64,7 @@ impl Host {
             flash: now,
             next: now,
             clicks: 0,
+            details: false,
             code: String::new(),
         })
     }
@@ -103,6 +105,7 @@ impl Host {
         self.history[63] = (32. * (s.peak as f32 / 32768.).sqrt()) as i32;
         if !s.connected {
             self.clicks = 0;
+            self.details = false;
         }
         if self.clicks > 0 && now >= self.next {
             self.clicks -= 1;
@@ -290,6 +293,30 @@ impl Canvas {
                 DIM,
                 true,
             );
+        } else if s.connected
+            && h.details
+            && let Some(d) = &s.diagnostics
+        {
+            let xor = s.recovered.saturating_sub(d.after_request);
+            let retry = if d.retry_enabled {
+                d.after_request.to_string()
+            } else {
+                "Выкл.".to_owned()
+            };
+            let rows = [
+                ("Колебания сети", format!("{} мс", d.jitter)),
+                ("Восстановлено XOR", xor.to_string()),
+                ("После запроса", retry),
+                ("Переполнения", d.overflows.to_string()),
+                ("Опустошения", d.underruns.to_string()),
+                ("Сбои Android", d.xruns.to_string()),
+            ];
+            for (i, (label, value)) in rows.iter().enumerate() {
+                let x = 44 + (i % 2) as i32 * 202;
+                let y = 269 + (i / 2) as i32 * 48;
+                self.label(label, x, y, 191, 14, DIM, false);
+                self.label(value, x, y + 18, 191, 17, MINT, false);
+            }
         } else if s.connected {
             self.label(&s.name, 44, 274, 390, 23, WHITE, false);
             self.label(
@@ -307,10 +334,10 @@ impl Canvas {
             let missing = s.lost.saturating_add(s.recovered);
             let per_packet = 100. / s.received.saturating_add(missing).max(1) as f64;
             let values = [
-                ["Игры", "Видео", "Музыка"][s.mode as usize].to_owned(),
+                ["Игры", "Видео", "Музыка", "Авто"][s.mode as usize].to_owned(),
                 format!("{} мс", s.buffer),
-                format!("{:.2} %", missing as f64 * per_packet),
-                format!("{:.2} %", s.lost as f64 * per_packet),
+                format!("{:.3} %", missing as f64 * per_packet),
+                format!("{:.3} %", s.lost as f64 * per_packet),
             ];
             for (i, (label, value)) in ["Режим", "Буфер", "Потери до", "После"]
                 .iter()
@@ -399,7 +426,24 @@ impl Canvas {
             true,
         );
         self.label(&format!("IP    {}", h.ip), 18, 515, 444, 14, DIM, true);
-        self.label("Доверенные устройства   ›", 24, 552, 432, 16, MINT, true);
+        if s.connected && s.diagnostics.is_some() {
+            self.label("Доверенные устройства   ›", 15, 552, 235, 15, MINT, true);
+            self.label(
+                if h.details {
+                    "‹   К соединению"
+                } else {
+                    "Диагностика   ›"
+                },
+                250,
+                552,
+                211,
+                15,
+                MINT,
+                true,
+            );
+        } else {
+            self.label("Доверенные устройства   ›", 24, 552, 432, 16, MINT, true);
+        }
     }
 }
 unsafe fn icon() -> HICON {
@@ -536,7 +580,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 });
             } else if (535..591).contains(&y) {
-                menu(hwnd, true);
+                let show_devices = with_host(|h| {
+                    let s = h.app.status();
+                    if x >= 250 && s.connected && s.diagnostics.is_some() {
+                        h.details = !h.details;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if show_devices {
+                    menu(hwnd, true);
+                }
             }
         }
         WM_ERASEBKGND => return 1,
@@ -608,7 +663,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.1.2"),
+            w!("AudioSwap 0.2.0"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

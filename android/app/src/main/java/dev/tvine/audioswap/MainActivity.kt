@@ -8,6 +8,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.edit
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,10 +47,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val prefs = getSharedPreferences("controls", MODE_PRIVATE)
-        Controls.mode = prefs.getInt("mode", 1)
+        Controls.mode = prefs.getInt("mode020", AUTO).coerceIn(0, AUTO)
         Controls.volume = prefs.getInt("volume", 90)
         if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("asked", false)) {
-            prefs.edit().putBoolean("asked", true).apply()
+            prefs.edit { putBoolean("asked", true) }
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         setContent {
@@ -71,6 +72,15 @@ private fun Dashboard() {
     val service = remember(context) { Intent(context, PlayerService::class.java) }
     var volume by remember { mutableIntStateOf(Controls.volume) }
     var mode by remember { mutableIntStateOf(Controls.mode) }
+    var settings by remember { mutableStateOf(false) }
+    var details by remember(link.connected) { mutableStateOf(false) }
+    val modes = listOf("Игры", "Видео", "Музыка", "Авто")
+    val descriptions = listOf(
+        "Быстрый отклик при стабильном Wi-Fi",
+        "Плавное воспроизведение фильмов",
+        "Увеличенный буфер для музыки",
+        "Подстройка буфера от 25 до 65 мс по качеству сети"
+    )
     var manual by remember { mutableStateOf(false) }
     var devices by remember { mutableStateOf(emptyList<JSONObject>()) }
     var selected by remember { mutableStateOf(prefs.getString("lastIp","")) }
@@ -85,7 +95,7 @@ private fun Dashboard() {
     }
     fun connect(peer: JSONObject) {
         selected = peer.getString("ip")
-        prefs.edit().putString("lastIp",selected).apply()
+        prefs.edit { putString("lastIp",selected) }
         Controls.connect(context, peer)
     }
     val peer = devices.find { it.getString("ip") == selected } ?: devices.firstOrNull()
@@ -126,17 +136,31 @@ private fun Dashboard() {
             if (link.connected) {
                 val missing = link.lost + link.recovered
                 val perPacket = 100.0 / max(1L, link.received + missing)
+                val residual = "%.3f %%".format(link.lost * perPacket)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Metric("Пинг", "${link.rtt} мс")
                     Metric("Буфер", "${link.buffer} мс")
-                    Metric("Восстановлено", link.recovered.toString())
+                    Metric("Потери", residual)
                 }
-                val before = "%.2f %%".format(missing * perPacket)
-                val after = "%.2f %%".format(link.lost * perPacket)
-                Text("Потери до и после восстановления", Modifier.padding(top = 14.dp),
-                    fontSize = 12.sp, color = Dim)
-                Text("$before   →   $after", fontSize = 17.sp, color = Mint,
-                    fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { details = !details }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (details) "Скрыть диагностику" else "Диагностика соединения")
+                }
+                if (details) {
+                    val d = link.diagnostics
+                    if (d != null) {
+                        HorizontalDivider(color = Dim.copy(alpha = .2f))
+                        DiagnosticRow("Колебания сети", "${d.jitter} мс")
+                        DiagnosticRow("Потери до восстановления", "%.3f %%".format(missing * perPacket))
+                        DiagnosticRow("Восстановлено XOR", (link.recovered - d.afterRequest).toString())
+                        DiagnosticRow("После запроса", if (d.retry) d.afterRequest.toString() else "Выкл.")
+                        DiagnosticRow("Осталось пропусков", link.lost.toString())
+                        DiagnosticRow("Переполнения очереди", d.overflows.toString())
+                        DiagnosticRow("Опустошения очереди", d.underruns.toString())
+                        DiagnosticRow("Сбои вывода Android", d.xruns.toString())
+                        if (!d.retry) Text("Для повторных запросов обновите AudioSwap на ПК до 0.2.0.",
+                            fontSize = 13.sp, color = Dim, modifier = Modifier.padding(top = 12.dp))
+                    }
+                }
             }
         }
         if (!link.active && devices.size>1) {
@@ -163,32 +187,48 @@ private fun Dashboard() {
                 Text("Подключиться по IP")
             }
         }
-        Text("Режим передачи",fontSize=17.sp,fontWeight=FontWeight.SemiBold)
-        Row(Modifier.fillMaxWidth().background(CardColor,RoundedCornerShape(17.dp)).padding(5.dp)){
-            listOf("Игры","Видео","Музыка").forEachIndexed { i,label ->
-                val color=if (mode==i) Mint else Color.Transparent
-                Box(Modifier.weight(1f).clip(RoundedCornerShape(13.dp)).background(color)
-                    .clickable {
-                        mode=i; Controls.mode=i
-                        prefs.edit().putInt("mode",i).apply()
-                    }.padding(vertical=13.dp),contentAlignment=Alignment.Center){
-                    Text(label,fontWeight=FontWeight.SemiBold,color=if(mode==i) Ink else Dim,fontSize=15.sp)
-                }
+        Column(Modifier.fillMaxWidth().background(CardColor,Rounded).padding(19.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Режим · ${modes[mode]}", Modifier.weight(1f), fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { settings = true }) { Text("Настройки") }
             }
+            Text(descriptions[mode], color = Dim, fontSize = 14.sp, lineHeight = 19.sp)
         }
-        Text(listOf("Минимальная задержка для быстрого Wi-Fi",
-            "Баланс задержки и плавности для фильмов",
-            "Увеличенный буфер для стабильного звука")[mode],fontSize=13.sp,color=Dim)
         Column(Modifier.fillMaxWidth().background(CardColor,Rounded).padding(19.dp)) {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
                 Text("Громкость",fontSize=16.sp,fontWeight=FontWeight.SemiBold)
                 Text("$volume %",color=Mint,fontSize=16.sp)
             }
             Slider(volume.toFloat(),onValueChange={volume=it.roundToInt();Controls.volume=volume},
-                valueRange=0f..100f,onValueChangeFinished={prefs.edit().putInt("volume",volume).apply()})
+                valueRange=0f..100f,onValueChangeFinished={prefs.edit { putInt("volume",volume) }})
         }
         Text("Для проверки задержки запустите «Тест синхронизации» на ПК. Bluetooth может добавлять задержку.",
             fontSize=13.sp,color=Dim,lineHeight=19.sp)
+    }
+    if (settings) {
+        AlertDialog(onDismissRequest = { settings = false },
+            title = { Text("Режим передачи") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    listOf(AUTO, 0, 1, 2).forEach { id ->
+                        Row(Modifier.fillMaxWidth().clickable {
+                            mode = id
+                            Controls.mode = id
+                            prefs.edit { putInt("mode020", id) }
+                            settings = false
+                        }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = mode == id, onClick = null)
+                            Column(Modifier.padding(start = 14.dp)) {
+                                Text(modes[id], color = if (mode == id) Mint else White,
+                                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                Text(descriptions[id], color = Dim, fontSize = 13.sp, lineHeight = 18.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { settings = false }) { Text("Закрыть") } })
     }
     if (manual) {
         var ip by remember { mutableStateOf(selected.orEmpty()) }
@@ -203,6 +243,13 @@ private fun Dashboard() {
             manual=false
             connect(JSONObject().put("ip",ip).put("name","").put("fingerprint",""))
         }){Text("Подключить")}},dismissButton={TextButton(onClick={manual=false}){Text("Отмена")}})
+    }
+}
+
+@Composable private fun DiagnosticRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f).padding(end = 8.dp), color = Dim, fontSize = 13.sp)
+        Text(value, color = White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

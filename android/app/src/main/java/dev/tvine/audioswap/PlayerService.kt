@@ -19,17 +19,25 @@ internal object Native {
     external fun stop()
 }
 
+internal const val AUTO = 3
+
+internal data class Diagnostics(
+    val jitter: Int, val afterRequest: Long, val overflows: Long,
+    val underruns: Long, val xruns: Long, val retry: Boolean
+)
+
 internal data class Link(
     val active: Boolean = false, val connected: Boolean = false, val message: String = "",
     val name: String = "", val ip: String = "", val code: String = "",
     val peak: Int = 0, val buffer: Int = 0, val rtt: Int = 0,
-    val received: Long = 0, val lost: Long = 0, val recovered: Long = 0
+    val received: Long = 0, val lost: Long = 0, val recovered: Long = 0,
+    val diagnostics: Diagnostics? = null
 )
 
 internal object Controls {
     val state = MutableStateFlow(Link())
     var volume = 90
-    var mode = 1
+    var mode = AUTO
 
     fun connect(context: Context, peer: JSONObject) {
         state.value = Link(active = true, message = "Подключение…", name = peer.optString("name"), ip = peer.getString("ip"))
@@ -109,7 +117,10 @@ class PlayerService : Service() {
             val state = Link(result.getBoolean(0), v.getBoolean("connected"), v.getString("message"),
                 v.getString("name"), v.getString("ip"), v.getString("code"), v.getInt("peak"),
                 v.getInt("buffer"), v.getInt("rtt"), v.getLong("received"), v.getLong("lost"),
-                v.getLong("recovered"))
+                v.getLong("recovered"), v.optJSONObject("diagnostics")?.let { d ->
+                    Diagnostics(d.getInt("jitter"), d.getLong("after_request"), d.getLong("overflows"),
+                        d.getLong("underruns"), d.getLong("xruns"), d.getBoolean("retry_enabled"))
+                })
             Controls.state.value = state
             if (!state.active) { stopSelf(); return }
             if (!state.connected && focused) {

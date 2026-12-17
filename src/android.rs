@@ -6,7 +6,7 @@ use jni::{
     objects::{JObject, JString},
     sys::{jboolean, jint, jstring},
 };
-use std::{ffi::c_void, ptr::null_mut};
+use std::{cell::UnsafeCell, ffi::c_void, ptr::null_mut};
 
 type Handle = *mut c_void;
 #[link(name = "aaudio")]
@@ -30,6 +30,8 @@ unsafe extern "C" {
         user: Handle,
     );
     fn AAudioStreamBuilder_openStream(builder: Handle, stream: *mut Handle) -> i32;
+    fn AAudioStream_getXRunCount(stream: Handle) -> i32;
+    fn AAudioStream_getDeviceId(stream: Handle) -> i32;
     fn AAudioStream_getFramesPerBurst(stream: Handle) -> i32;
     fn AAudioStream_setBufferSizeInFrames(stream: Handle, frames: i32) -> i32;
     fn AAudioStream_requestStart(stream: Handle) -> i32;
@@ -39,13 +41,13 @@ unsafe extern "C" {
 
 struct Callback {
     ring: Arc<Ring>,
-    renderer: Renderer,
+    renderer: UnsafeCell<Renderer>,
 }
 unsafe extern "C" fn render(_: Handle, user: Handle, data: Handle, n: i32) -> i32 {
     // AAudio serializes callbacks, supplies n stereo I16 frames and never owns user.
     unsafe {
-        let c = &mut *user.cast::<Callback>();
-        c.renderer.render(
+        let c = &*user.cast::<Callback>();
+        (&mut *c.renderer.get()).render(
             &c.ring,
             std::slice::from_raw_parts_mut(data.cast::<i16>(), n as usize * 2),
         );
@@ -60,13 +62,17 @@ unsafe extern "C" fn disconnected(_: Handle, user: Handle, _: i32) {
 
 struct Stream {
     handle: Handle,
-    _callback: Box<Callback>,
+    callback: Box<Callback>,
+    device: i32,
+    burst: i32,
+    xruns: i32,
+    tuner: adaptive::OutputTuner,
 }
 impl Stream {
     fn open(ring: Arc<Ring>) -> Result<Self> {
-        let mut callback = Box::new(Callback {
+        let callback = Box::new(Callback {
             ring,
-            renderer: Renderer::default(),
+            renderer: UnsafeCell::new(Renderer::default()),
         });
         let mut b = null_mut();
         let mut handle = null_mut();
@@ -87,21 +93,55 @@ impl Stream {
             AAudioStreamBuilder_setDataCallback(
                 b,
                 render,
-                (&mut *callback as *mut Callback).cast(),
+                (&*callback as *const Callback).cast_mut().cast(),
             );
             let rc = AAudioStreamBuilder_openStream(b, &mut handle);
             AAudioStreamBuilder_delete(b);
             ensure!(rc == 0);
+            let burst = AAudioStream_getFramesPerBurst(handle);
             let player = Self {
                 handle,
-                _callback: callback,
+                callback,
+                burst,
+                device: AAudioStream_getDeviceId(handle),
+                xruns: AAudioStream_getXRunCount(handle).max(0),
+                tuner: adaptive::OutputTuner::new(Instant::now()),
             };
-            AAudioStream_setBufferSizeInFrames(handle, 2 * AAudioStream_getFramesPerBurst(handle));
+            if burst > 0 {
+                AAudioStream_setBufferSizeInFrames(handle, 2 * burst);
+            }
             ensure!(AAudioStream_requestStart(handle) == 0);
             Ok(player)
         }
     }
 }
+impl client::Output for Stream {
+    fn poll(&mut self, now: Instant) {
+        // The stream owner is the only thread allowed to resize or reopen it.
+        unsafe {
+            let device = AAudioStream_getDeviceId(self.handle);
+            if device > 0 {
+                if self.device > 0 && device != self.device {
+                    self.callback.ring.disconnected.store(true, Release);
+                    return;
+                }
+                self.device = device;
+            }
+            let count = AAudioStream_getXRunCount(self.handle);
+            if count >= 0 {
+                let delta = count.saturating_sub(self.xruns).max(0) as u32;
+                self.xruns = count;
+                self.callback.ring.xruns.fetch_add(delta, Relaxed);
+                if let Some(size) = self.tuner.sample(now, delta)
+                    && self.burst > 0
+                {
+                    AAudioStream_setBufferSizeInFrames(self.handle, self.burst * size);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         unsafe {
@@ -165,7 +205,7 @@ pub extern "system" fn Java_dev_tvine_audioswap_Native_status(
 ) -> jstring {
     let slot = ACTIVE.lock().unwrap();
     if let Some(app) = &*slot {
-        app.mode.store(mode.clamp(0, 2) as u8, Relaxed);
+        app.mode.store(mode.clamp(0, AUTO.into()) as u8, Relaxed);
         app.volume.store(volume.clamp(0, 100) as u8, Relaxed);
         json(env, (app.running(), app.status()))
     } else {

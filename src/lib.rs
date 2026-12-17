@@ -19,16 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod adaptive;
 #[cfg(target_os = "android")]
 mod android;
 pub mod audio;
 pub mod client;
+#[cfg(not(target_os = "android"))]
+mod history;
 mod repair;
 #[cfg(not(target_os = "android"))]
 pub mod server;
 
 pub const PORT: u16 = 48531;
 pub const PCM: usize = 960;
+pub const AUTO: u8 = 3;
+const MAX_RETRIES: usize = 8;
 const PACKET: usize = 8 + PCM + 16;
 const FIND: &[u8] = b"AudioSwap/1?";
 const SECOND: Duration = Duration::from_secs(1);
@@ -38,6 +43,16 @@ pub struct Peer {
     pub ip: String,
     pub name: String,
     pub fingerprint: String,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+pub struct Diagnostics {
+    pub jitter: u32,
+    pub after_request: u64,
+    pub overflows: u64,
+    pub underruns: u32,
+    pub xruns: u32,
+    pub retry_enabled: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
@@ -56,6 +71,7 @@ pub struct State {
     pub mode: u8,
     pub peak: u32,
     pub rtt: u32,
+    pub diagnostics: Option<Diagnostics>,
 }
 
 pub struct App {
@@ -76,7 +92,7 @@ impl App {
             stopped: AtomicBool::new(false),
             socket: Mutex::new(None),
             answer: AtomicU8::new(0),
-            mode: AtomicU8::new(1),
+            mode: AtomicU8::new(AUTO),
             volume: AtomicU8::new(90),
         })
     }
@@ -164,12 +180,15 @@ struct Join {
     port: u16,
     #[serde(default)]
     xor_pairs: bool,
+    #[serde(default)]
+    retry_v1: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Compare,
     Denied,
     Ready,
+    ReadyRetry,
     Pong,
 }
 #[derive(Serialize, Deserialize)]
@@ -181,6 +200,10 @@ struct Stats {
     recovered: u64,
     buffer: u32,
     rtt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<Diagnostics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retry: Vec<u64>,
 }
 
 // Independent TLS 1.3 exporter bytes bind the displayed code and the UDP key

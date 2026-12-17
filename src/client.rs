@@ -115,7 +115,7 @@ impl std::fmt::Display for JoinIssue {
 impl std::error::Error for JoinIssue {}
 
 type Control = StreamOwned<ClientConnection, TcpStream>;
-fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, Session)> {
+fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, Session, bool)> {
     let ip = peer.ip.parse::<Ipv4Addr>().context(JoinIssue::Address)?;
     ensure!(local(ip), JoinIssue::Subnet);
     let mut socket = TcpStream::connect_timeout(&(ip, PORT).into(), 4 * SECOND)
@@ -188,6 +188,7 @@ fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, 
             token: token.clone(),
             port: udp.local_addr()?.port(),
             xor_pairs: true,
+            retry_v1: true,
         },
     )
     .context(JoinIssue::Request)?;
@@ -201,7 +202,8 @@ fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, 
         reply = receive(&mut tls).context(JoinIssue::Confirm)?;
         tls.sock.set_read_timeout(Some(4 * SECOND))?;
     }
-    if !matches!(reply, Reply::Ready) {
+    let retry_enabled = matches!(reply, Reply::ReadyRetry);
+    if !retry_enabled && !matches!(reply, Reply::Ready) {
         bail!(JoinIssue::Denied)
     }
     peer.fingerprint = id;
@@ -214,51 +216,78 @@ fn join(app: &App, peer: &mut Peer, phone: &str) -> Result<(Control, UdpSocket, 
         s.code.clear();
         s.message = "В эфире".into();
     });
-    Ok((tls, udp, session))
+    Ok((tls, udp, session, retry_enabled))
 }
 
-fn stream<P>(
+pub trait Output {
+    fn poll(&mut self, _now: Instant) {}
+}
+impl Output for Arc<Ring> {}
+
+fn stream<P: Output>(
     app: &Arc<App>,
     mut tls: Control,
     udp: UdpSocket,
     session: Session,
+    retry_enabled: bool,
     open: &impl Fn(Arc<Ring>) -> Result<P>,
 ) -> Result<()> {
     let ip = tls.sock.peer_addr()?.ip();
     let ring = Ring::new(app.clone());
-    let mut player = open(ring.clone())?;
+    let mut player = Some(open(ring.clone())?);
     let mut queue = Queue::new(ring.clone());
     let mut buf = [0; PACKET + 1];
-    let ended = AtomicBool::new(false);
+    let rtt = std::sync::atomic::AtomicU32::new(8);
+    let (wake, requests) = std::sync::mpsc::sync_channel::<Vec<(u64, Instant)>>(2);
     thread::scope(|scope| {
-        let heartbeat = scope.spawn(|| -> Result<()> {
-            while app.running() && !ended.load(Acquire) {
+        let ping = &rtt;
+        let feedback = &ring;
+        // A retry wakes the control thread immediately. No TCP operation is
+        // ever performed on the UDP receiver or the audio callback thread.
+        let heartbeat = scope.spawn(move || -> Result<()> {
+            let mut pending = Vec::new();
+            while app.running() {
                 let stat = app.status();
+                let mode = app.mode.load(Relaxed);
                 let start = Instant::now();
+                let retry = pending
+                    .drain(..)
+                    .filter_map(|(id, deadline)| (deadline > start).then_some(id))
+                    .inspect(|&id| feedback.mark_requested(id))
+                    .collect();
                 send(
                     &mut tls,
                     &Stats {
-                        mode: app.mode.load(Relaxed),
+                        mode: if !retry_enabled && mode == AUTO {
+                            1
+                        } else {
+                            mode
+                        },
                         received: stat.received,
                         lost: stat.lost,
                         recovered: stat.recovered,
                         buffer: stat.buffer,
                         rtt: stat.rtt,
+                        diagnostics: stat.diagnostics.filter(|_| retry_enabled),
+                        retry,
                     },
                 )?;
                 ensure!(matches!(receive::<Reply>(&mut tls)?, Reply::Pong));
-                app.set(|s| s.rtt = start.elapsed().as_millis() as u32);
-                for _ in 0..10 {
-                    if !app.running() || ended.load(Acquire) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(80));
+                let ms = start.elapsed().as_micros().div_ceil(1000) as u32;
+                ping.store(ms, Relaxed);
+                app.set(|s| s.rtt = ms);
+                match requests.recv_timeout(Duration::from_millis(800)) {
+                    Ok(batch) => pending = batch,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
                 }
             }
             Ok(())
         });
         let result = (|| -> Result<()> {
             let mut last = Instant::now();
+            let mut opened = Instant::now();
+            let mut next_open = opened;
             let mut reopen = 0;
             let mut waiting = false;
             while app.running() && !heartbeat.is_finished() {
@@ -278,25 +307,47 @@ fn stream<P>(
                     }
                     _ => {}
                 }
-                if queue.waiting() {
-                    queue.expire();
+                let now = Instant::now();
+                queue.tick(now);
+                if retry_enabled && queue.waiting() {
+                    let batch = queue.retries(now, rtt.load(Relaxed));
+                    if !batch.is_empty() {
+                        let _ = wake.try_send(batch);
+                    }
                 }
                 if waiting != queue.waiting() {
                     waiting = queue.waiting();
                     udp.set_read_timeout(Some(Duration::from_millis(if waiting {
-                        3
+                        1
                     } else {
                         70
                     })))?;
                 }
                 if last.elapsed() >= Duration::from_millis(50) {
+                    if let Some(output) = player.as_mut()
+                        && !ring.disconnected.load(Acquire)
+                    {
+                        output.poll(now);
+                    }
                     if ring.disconnected.swap(false, AcqRel) {
-                        drop(player);
+                        drop(player.take());
+                        if opened.elapsed() >= 5 * SECOND {
+                            reopen = 0;
+                        }
+                        next_open = now;
+                    }
+                    if player.is_none() && now >= next_open {
+                        // A route may be temporarily unavailable while Android
+                        // switches devices. Keep draining UDP during the change.
+                        queue.reset_output();
                         reopen += 1;
                         ensure!(reopen <= 12, "Ошибка аудиовыхода");
-                        player = open(ring.clone())?;
+                        opened = now;
+                        player = open(ring.clone()).ok();
+                        next_open = now + Duration::from_millis(150);
                     }
                     app.set(|s| {
+                        s.diagnostics = Some(queue.diagnostics(retry_enabled));
                         s.received = queue.received;
                         s.lost = queue.lost;
                         s.recovered = queue.recovered;
@@ -309,13 +360,18 @@ fn stream<P>(
             }
             Ok(())
         })();
-        ended.store(true, Release);
+        drop(wake);
         let _ = heartbeat.join();
         result
     })
 }
 
-pub fn run<P>(app: Arc<App>, mut peer: Peer, phone: &str, open: impl Fn(Arc<Ring>) -> Result<P>) {
+pub fn run<P: Output>(
+    app: Arc<App>,
+    mut peer: Peer,
+    phone: &str,
+    open: impl Fn(Arc<Ring>) -> Result<P>,
+) {
     let mut retry = false;
     let mut attempts = 0;
     let mut outage = Instant::now();
@@ -334,10 +390,10 @@ pub fn run<P>(app: Arc<App>, mut peer: Peer, phone: &str, open: impl Fn(Arc<Ring
             }
         });
         match join(&app, &mut peer, phone) {
-            Ok((tls, udp, session)) => {
+            Ok((tls, udp, session, retry_enabled)) => {
                 retry = true;
                 attempts = 0;
-                if stream(&app, tls, udp, session, &open).is_err() {
+                if stream(&app, tls, udp, session, retry_enabled, &open).is_err() {
                     app.set(|s| {
                         s.message =
                             "Не удалось запустить звук. Проверьте аудиовыход телефона".into()

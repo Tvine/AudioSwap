@@ -1,4 +1,5 @@
 use super::*;
+use history::History;
 use rustls::{ServerConfig, ServerConnection, pki_types::PrivatePkcs8KeyDer};
 use std::collections::BTreeMap;
 
@@ -7,6 +8,8 @@ pub struct Sender {
     session: Session,
     seq: u64,
     repair: Option<repair::Encoder>,
+    history: Option<Arc<Mutex<History>>>,
+    early_repair: Arc<AtomicBool>,
     pub app: Arc<App>,
     alive: Arc<AtomicBool>,
 }
@@ -16,6 +19,11 @@ impl Sender {
     }
     fn transmit(&self, id: u64, pcm: &repair::Block) -> Result<()> {
         let bytes = self.session.seal(id, pcm);
+        if id & repair::REPAIR == 0
+            && let Some(cache) = &self.history
+        {
+            cache.lock().unwrap().insert(id, bytes, Instant::now());
+        }
         match self.udp.send(&bytes) {
             Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e.into()),
             _ => Ok(()),
@@ -27,7 +35,7 @@ impl Sender {
         self.seq += 1;
         self.transmit(n, pcm)?;
         if let Some(encoder) = &mut self.repair
-            && let Some((id, parity)) = encoder.push(n, pcm, self.app.mode.load(Relaxed) == 0)
+            && let Some((id, parity)) = encoder.push(n, pcm, self.early_repair.load(Relaxed))
         {
             self.transmit(id, &parity)?;
         }
@@ -216,13 +224,24 @@ impl Server {
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         udp.connect((ip, join.port))?;
         udp.set_nonblocking(true)?;
-        send(&mut tls, &Reply::Ready)?;
+        let history = join.retry_v1.then(|| Arc::new(Mutex::new(History::new())));
+        let resend = udp.try_clone()?;
+        let early_repair = Arc::new(AtomicBool::new(false));
+        // Older phones only understand the original Ready variant.
+        let reply = if join.retry_v1 {
+            Reply::ReadyRetry
+        } else {
+            Reply::Ready
+        };
+        send(&mut tls, &reply)?;
         self.app.set(|s| s.connected = true);
         let alive = Arc::new(AtomicBool::new(true));
         let output = Sender {
             udp,
             session,
             seq: 0,
+            history: history.clone(),
+            early_repair: early_repair.clone(),
             repair: join.xor_pairs.then(repair::Encoder::new),
             app: self.app.clone(),
             alive: alive.clone(),
@@ -234,9 +253,21 @@ impl Server {
                 && self.phones.lock().unwrap().contains_key(&id)
             {
                 let stat: Stats = receive(&mut tls)?;
-                self.app.mode.store(stat.mode.min(2), Relaxed);
+                let mode = stat.mode.min(if join.retry_v1 { AUTO } else { 2 });
+                early_repair.store(mode == 0 || (mode == AUTO && stat.buffer <= 25), Relaxed);
+                if let Some(cache) = &history {
+                    for &id in stat.retry.iter().take(MAX_RETRIES) {
+                        let packet = cache.lock().unwrap().take(id, Instant::now());
+                        if let Some(packet) = packet {
+                            // A retry is best effort. Never block capture on the network.
+                            let _ = resend.send(&packet);
+                        }
+                    }
+                }
+                self.app.mode.store(mode, Relaxed);
                 self.app.set(|s| {
-                    s.mode = stat.mode.min(2);
+                    s.mode = mode;
+                    s.diagnostics = stat.diagnostics;
                     s.received = stat.received;
                     s.lost = stat.lost;
                     s.recovered = stat.recovered;
