@@ -10,6 +10,7 @@ pub struct Sender {
     repair: Option<repair::Encoder>,
     history: Option<Arc<Mutex<History>>>,
     early_repair: Arc<AtomicBool>,
+    live: Arc<AtomicBool>,
     pub app: Arc<App>,
     alive: Arc<AtomicBool>,
 }
@@ -24,6 +25,9 @@ impl Sender {
         {
             cache.lock().unwrap().insert(id, bytes, Instant::now());
         }
+        if self.live.load(Acquire) {
+            return Ok(());
+        }
         match self.udp.send(&bytes) {
             Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e.into()),
             _ => Ok(()),
@@ -34,7 +38,8 @@ impl Sender {
         ensure!(n < repair::REPAIR);
         self.seq += 1;
         self.transmit(n, pcm)?;
-        if let Some(encoder) = &mut self.repair
+        if !self.live.load(Acquire)
+            && let Some(encoder) = &mut self.repair
             && let Some((id, parity)) = encoder.push(n, pcm, self.early_repair.load(Relaxed))
         {
             self.transmit(id, &parity)?;
@@ -228,7 +233,11 @@ impl Server {
         let resend = udp.try_clone()?;
         let early_repair = Arc::new(AtomicBool::new(false));
         // Older phones only understand the original Ready variant.
-        let reply = if join.retry_v1 {
+        let can_switch = join.retry_v1 && join.live_v1;
+        let live = Arc::new(AtomicBool::new(false));
+        let reply = if can_switch {
+            Reply::ReadyLive
+        } else if join.retry_v1 {
             Reply::ReadyRetry
         } else {
             Reply::Ready
@@ -241,12 +250,14 @@ impl Server {
             session,
             seq: 0,
             history: history.clone(),
+            live: live.clone(),
             early_repair: early_repair.clone(),
             repair: join.xor_pairs.then(repair::Encoder::new),
             app: self.app.clone(),
             alive: alive.clone(),
         };
         let audio = thread::spawn(move || capture(output));
+        let mut bytes = Vec::with_capacity(MAX_LIVE * PACKET);
         let result = (|| -> Result<()> {
             while self.app.running()
                 && !audio.is_finished()
@@ -255,7 +266,21 @@ impl Server {
                 let stat: Stats = receive(&mut tls)?;
                 let mode = stat.mode.min(if join.retry_v1 { AUTO } else { 2 });
                 early_repair.store(repair::early(mode, stat.buffer), Relaxed);
+                let mut reply = Reply::Pong;
+                bytes.clear();
                 if let Some(cache) = &history {
+                    if can_switch {
+                        // Do not hold the capture thread's lock across network I/O.
+                        let cache = cache.lock().unwrap();
+                        if let Some(from) = stat.live_from {
+                            live.store(true, Release);
+                            cache.live(from, Instant::now(), &mut bytes);
+                        }
+                        reply = Reply::Live {
+                            next: cache.next,
+                            count: (bytes.len() / PACKET) as u8,
+                        };
+                    }
                     for &id in stat.retry.iter().take(MAX_RETRIES) {
                         let packet = cache.lock().unwrap().take(id, Instant::now());
                         if let Some(packet) = packet {
@@ -274,7 +299,16 @@ impl Server {
                     s.buffer = stat.buffer;
                     s.rtt = stat.rtt;
                 });
-                send(&mut tls, &Reply::Pong)?;
+                if bytes.is_empty() {
+                    send(&mut tls, &reply)?;
+                } else {
+                    // One TLS record for the response and its authenticated frames.
+                    let mut record = Vec::with_capacity(64 + bytes.len());
+                    send(&mut record, &reply)?;
+                    record.extend_from_slice(&bytes);
+                    tls.write_all(&record)?;
+                    tls.flush()?;
+                }
             }
             Ok(())
         })();
@@ -315,6 +349,99 @@ mod tests {
                 "server quit before TLS ClientHello: {error:#}"
             );
         });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn udp_blackout_keeps_same_session_and_resumes_pcm() {
+        verify_cutover(drop_udp::<true>);
+    }
+
+    #[test]
+    fn recurring_udp_bursts_resume_without_repairing() {
+        verify_cutover(drop_udp::<false>);
+    }
+
+    fn drop_udp<const PERMANENT: bool>(mut out: Sender) {
+        let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receiver = out.udp.peer_addr().unwrap();
+        while out.running() {
+            // After 48 healthy packets discard either all UDP or bursts of
+            // ten packets in every twenty. TLS stays up throughout.
+            if out.seq >= 48 && !out.live.load(Acquire) {
+                let phase = (out.seq - 48) % 20;
+                if phase == 0 {
+                    out.udp.connect(sink.local_addr().unwrap()).unwrap();
+                } else if !PERMANENT && phase == 10 {
+                    out.udp.connect(receiver).unwrap();
+                }
+            }
+            out.send(&[48; PCM]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn verify_cutover(capture: fn(Sender)) {
+        use crate::audio::{Renderer, Ring};
+        use crate::tests::{NETWORK, wait};
+        let _exclusive = NETWORK.lock().unwrap();
+        let dir = std::env::temp_dir().join(hex::encode(random().unwrap()));
+        let pc = App::new(dir.join("host"));
+        let phone = App::new(dir.join("phone"));
+        let host = Server::new(pc.clone(), "Office").unwrap();
+        let server = thread::spawn(move || host.run(capture).unwrap());
+        wait(|| pc.status().listening);
+        let peer = Peer {
+            ip: "127.0.0.1".into(),
+            ..Peer::default()
+        };
+        let (opened, rings) = std::sync::mpsc::channel::<Arc<Ring>>();
+        let receiver = phone.clone();
+        let worker = thread::spawn(move || {
+            client::run(receiver, peer, "S23 FE", |r| {
+                opened.send(r.clone()).unwrap();
+                Ok(r)
+            })
+        });
+        wait(|| !pc.status().code.is_empty());
+        pc.answer.store(1, Release);
+        let ring = rings.recv_timeout(4 * SECOND).unwrap();
+        let mut render = Renderer::default();
+        let mut out = [0; 480];
+        wait(|| phone.status().received >= 10);
+        assert!(!phone.status().diagnostics.unwrap().reliable);
+        wait(|| {
+            for _ in 0..5 {
+                render.render(&ring, &mut out);
+            }
+            phone.status().diagnostics.is_some_and(|d| d.reliable)
+        });
+        let switched = phone.status().received;
+        wait(|| {
+            for _ in 0..5 {
+                render.render(&ring, &mut out);
+            }
+            phone.status().received >= switched + 25 && out.iter().any(|&v| v > 100)
+        });
+        let at_switch = phone.status();
+        wait(|| {
+            for _ in 0..5 {
+                render.render(&ring, &mut out);
+            }
+            phone.status().received >= at_switch.received + 80
+        });
+        let after = phone.status();
+        println!("UDP disrupted at 48, after fallback: {after:?}");
+        assert_eq!(after.lost, at_switch.lost);
+        assert!(after.lost > 0);
+        assert!(
+            after.connected && after.code.is_empty() && pc.status().diagnostics.unwrap().reliable
+        );
+        assert!(rings.try_recv().is_err(), "unexpected re-open or reconnect");
+        phone.stop();
+        worker.join().unwrap();
+        pc.stop();
+        server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

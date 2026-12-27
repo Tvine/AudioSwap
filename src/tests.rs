@@ -74,7 +74,8 @@ fn clock_drift_30_minutes() {
     }
 }
 
-fn wait(until: impl Fn() -> bool) {
+pub(super) static NETWORK: Mutex<()> = Mutex::new(());
+pub(super) fn wait(mut until: impl FnMut() -> bool) {
     for _ in 0..200 {
         if until() {
             return;
@@ -91,6 +92,7 @@ fn tone(mut out: Sender) {
 }
 #[test]
 fn pairing_and_audio() {
+    let _exclusive = NETWORK.lock().unwrap();
     let dir = std::env::temp_dir().join(hex::encode(random().unwrap()));
     let pc = App::new(dir.join("host"));
     let server = Arc::new(Server::new(pc.clone(), "Office").unwrap());
@@ -247,11 +249,11 @@ fn unrecoverable_gap_is_counted_and_duplicate_parity_ignored() {
 fn legacy_protocol_omits_repair_capability() {
     let join: Join =
         serde_json::from_str(r#"{"phone":"Android","port":48532,"token":"test"}"#).unwrap();
-    assert!(!join.xor_pairs && !join.retry_v1);
+    assert!(!join.xor_pairs && !join.retry_v1 && !join.live_v1);
     let stats: Stats =
         serde_json::from_str(r#"{"mode":1,"received":10,"lost":2,"buffer":35,"rtt":4}"#).unwrap();
     assert_eq!(stats.recovered, 0);
-    assert!(stats.diagnostics.is_none() && stats.retry.is_empty());
+    assert!(stats.diagnostics.is_none() && stats.retry.is_empty() && stats.live_from.is_none());
 }
 
 #[test]

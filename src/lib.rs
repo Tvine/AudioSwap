@@ -34,6 +34,8 @@ pub const PORT: u16 = 48531;
 pub const PCM: usize = 960;
 pub const AUTO: u8 = 3;
 const MAX_RETRIES: usize = 8;
+// Bound a single catch-up response to 60 ms of live audio.
+const MAX_LIVE: usize = 12;
 const PACKET: usize = 8 + PCM + 16;
 const FIND: &[u8] = b"AudioSwap/1?";
 const SECOND: Duration = Duration::from_secs(1);
@@ -53,6 +55,8 @@ pub struct Diagnostics {
     pub underruns: u32,
     pub xruns: u32,
     pub retry_enabled: bool,
+    #[serde(default)]
+    pub reliable: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
@@ -171,9 +175,11 @@ fn settings(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 fn send(w: &mut impl Write, data: &impl Serialize) -> Result<()> {
-    let buf = serde_json::to_vec(data)?;
-    ensure!(buf.len() <= 1024);
-    w.write_all(&(buf.len() as u16).to_be_bytes())?;
+    let mut buf = vec![0; 2];
+    serde_json::to_writer(&mut buf, data)?;
+    let len = buf.len() - 2;
+    ensure!(len <= 1024);
+    buf[..2].copy_from_slice(&(len as u16).to_be_bytes());
     w.write_all(&buf)?;
     w.flush()?;
     Ok(())
@@ -197,6 +203,8 @@ struct Join {
     xor_pairs: bool,
     #[serde(default)]
     retry_v1: bool,
+    #[serde(default)]
+    live_v1: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -204,6 +212,8 @@ enum Reply {
     Denied,
     Ready,
     ReadyRetry,
+    ReadyLive,
+    Live { next: u64, count: u8 },
     Pong,
 }
 #[derive(Serialize, Deserialize)]
@@ -219,6 +229,8 @@ struct Stats {
     diagnostics: Option<Diagnostics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retry: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_from: Option<u64>,
 }
 
 // Independent TLS 1.3 exporter bytes bind the displayed code and the UDP key

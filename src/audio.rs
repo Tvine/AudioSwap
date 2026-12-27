@@ -57,14 +57,29 @@ impl Ring {
     // ring holds only half a burst, it has until that next call to refill.
     // Leave 2 ms of material for the renderer’s end-of-buffer fade.
     fn remaining(&self, now: Instant, ahead: u64) -> Duration {
-        let age = self
+        // The callback can publish a timestamp newer than this receive tick.
+        // A signed wrapping delta avoids treating it as 71 minutes of silence.
+        let age = (self
             .micros(now)
-            .wrapping_sub(self.rendered_us.load(Acquire));
+            .wrapping_sub(self.rendered_us.load(Acquire)) as i32)
+            .max(0) as u32;
         let burst = u64::from(self.burst.load(Relaxed).max(1));
         let frames = u64::from(self.queued()) + ahead * u64::from(FRAMES);
         let full = frames.saturating_sub(96) / burst;
         let due = (full + 1) * burst * 1000 / 48;
         Duration::from_micros(due.saturating_sub(u64::from(age)))
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn stalled(&self, now: Instant) -> bool {
+        // Only while audio is permitted and waiting to be played. AAudio
+        // sometimes stops issuing callbacks without a disconnect notification.
+        let age = self
+            .micros(now)
+            .wrapping_sub(self.rendered_us.load(Acquire));
+        self.app.audible.load(Acquire)
+            && self.queued() >= FRAMES
+            && (1_000_000..(1 << 31)).contains(&age)
     }
 
     pub fn queued(&self) -> u32 {
@@ -208,7 +223,11 @@ impl Queue {
     }
 
     fn drain(&mut self, expire: bool, now: Instant) {
-        while self.next < self.end {
+        self.drain_until(self.end, expire, now);
+    }
+
+    fn drain_until(&mut self, end: u64, expire: bool, now: Instant) {
+        while self.next < end {
             if let Some(data) = Self::lookup(&self.data, self.next).copied() {
                 self.commit(Some(&data), false);
             } else if let Some(pcm) = self.recover(self.next) {
@@ -224,6 +243,31 @@ impl Queue {
         }
     }
 
+    pub(crate) fn cursor(&self) -> u64 {
+        self.next
+    }
+
+    pub(crate) fn frontier(&self) -> u64 {
+        self.end
+    }
+
+    // TCP delivers an ordered suffix. If the sender trimmed a long backlog,
+    // account for the omitted audio once, without queuing a wall of silence.
+    pub(crate) fn resume_at(&mut self, first: u64, now: Instant) {
+        if first <= self.next {
+            return;
+        }
+        self.drain_until(first.min(self.end), true, now);
+        if first > self.next {
+            self.lost += first - self.next;
+            self.next = first;
+            self.end = first;
+            self.fade_in = true;
+            self.adaptive.interrupt();
+        }
+        self.drain(false, now);
+    }
+
     pub fn waiting(&self) -> bool {
         self.next < self.end
     }
@@ -236,6 +280,7 @@ impl Queue {
             underruns: self.ring.underruns.load(Relaxed),
             xruns: self.ring.xruns.load(Relaxed),
             retry_enabled,
+            reliable: false,
         }
     }
 
@@ -243,6 +288,7 @@ impl Queue {
     pub fn reset_output(&mut self) {
         let r = &self.ring;
         r.playing.store(false, Release);
+        r.rendered_us.store(r.micros(Instant::now()), Release);
         r.read.store(r.write.load(Acquire), Release);
         r.auto_ms.store(35, Relaxed);
         self.next = self.end;
@@ -600,5 +646,39 @@ mod tests {
         assert_eq!(ring.sample(FRAMES * 2 - 1), [0., 0.]);
         assert!(ring.sample(FRAMES * 2)[0] < 500.);
         assert_eq!(ring.sample(FRAMES * 2 + 48), ring.sample(0));
+    }
+
+    #[test]
+    fn stalled_callback_requires_queued_audio_and_permitted_focus() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::new(ring.clone());
+        let t = ring.origin;
+        assert!(!ring.stalled(t + 2 * SECOND));
+        q.push(0, &[1; PCM]);
+        assert!(ring.stalled(t + 2 * SECOND));
+        ring.app.focus_change(-2);
+        assert!(!ring.stalled(t + 2 * SECOND));
+        ring.app.focus_change(1);
+        let mut render = Renderer::default();
+        render.render_at(&ring, &mut [0; 480], t + 2 * SECOND);
+        let earlier = t + 2 * SECOND - Duration::from_micros(1);
+        assert!(!ring.stalled(earlier));
+        assert!(ring.remaining(earlier, 0) >= Duration::from_millis(5));
+        assert!(!ring.stalled(t + 2 * SECOND));
+        assert!(ring.stalled(t + 3 * SECOND));
+    }
+
+    #[test]
+    fn switch_skips_backlog_but_counts_missing_and_preserves_pending_pcm() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::new(ring.clone());
+        let now = Instant::now();
+        q.push_at(0, &[1; PCM], now);
+        q.push_at(2, &[1; PCM], now);
+        q.resume_at(500, now);
+        q.push_at(500, &[1; PCM], now);
+        assert_eq!((q.received, q.lost, q.cursor()), (3, 498, 501));
+        assert_eq!(ring.queued(), 4 * FRAMES);
+        assert!(!q.waiting());
     }
 }

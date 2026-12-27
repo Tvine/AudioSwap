@@ -24,7 +24,7 @@ internal const val AUTO = 3
 
 internal data class Diagnostics(
     val jitter: Int, val afterRequest: Long, val overflows: Long,
-    val underruns: Long, val xruns: Long, val retry: Boolean
+    val underruns: Long, val xruns: Long, val retry: Boolean, val reliable: Boolean
 )
 
 internal data class Link(
@@ -141,7 +141,8 @@ class PlayerService : Service() {
                 v.getInt("buffer"), v.getInt("rtt"), v.getLong("received"), v.getLong("lost"),
                 v.getLong("recovered"), v.optJSONObject("diagnostics")?.let { d ->
                     Diagnostics(d.getInt("jitter"), d.getLong("after_request"), d.getLong("overflows"),
-                        d.getLong("underruns"), d.getLong("xruns"), d.getBoolean("retry_enabled"))
+                        d.getLong("underruns"), d.getLong("xruns"), d.getBoolean("retry_enabled"),
+                        d.optBoolean("reliable"))
                 })
             Controls.state.value = state
             if (!state.active) { stopSelf(); return }

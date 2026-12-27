@@ -117,6 +117,10 @@ impl Stream {
 }
 impl client::Output for Stream {
     fn poll(&mut self, now: Instant) {
+        if self.callback.ring.stalled(now) {
+            self.callback.ring.disconnected.store(true, Release);
+            return;
+        }
         // The stream owner is the only thread allowed to resize or reopen it.
         unsafe {
             let device = AAudioStream_getDeviceId(self.handle);

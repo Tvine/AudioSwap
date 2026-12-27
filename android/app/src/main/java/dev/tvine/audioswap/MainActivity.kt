@@ -242,7 +242,8 @@ private fun Dashboard() {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     val missing = link.lost + link.recovered
                     val percent = 100.0 / max(1L, link.received + missing)
-                    Text(link.ip + "  ·  Стерео 48 кГц", color = Dim)
+                    val transport = if (link.diagnostics?.reliable == true) "TCP" else "UDP"
+                    Text("${link.ip}  ·  $transport  ·  Стерео 48 кГц", color = Dim)
                     DiagnosticRow("Пинг", "${link.rtt} мс")
                     DiagnosticRow("Буфер", "${link.buffer} мс")
                     DiagnosticRow("Потери до", "%.3f %%".format(missing * percent))

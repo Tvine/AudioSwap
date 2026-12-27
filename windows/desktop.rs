@@ -421,8 +421,13 @@ impl Canvas {
         let missing = s.lost.saturating_add(s.recovered);
         let unit = 100. / s.received.saturating_add(missing).max(1) as f64;
         let mode = ["Игры", "Видео", "Музыка", "Авто"][s.mode.min(3) as usize];
+        let transport = if s.diagnostics.as_ref().is_some_and(|d| d.reliable) {
+            "TCP"
+        } else {
+            "UDP"
+        };
         self.label(
-            &format!("{}   ·   {}   ·   48 кГц", s.ip, mode),
+            &format!("{}   ·   {}   ·   {}   ·   48 кГц", s.ip, mode, transport),
             20,
             66,
             W - 40,
@@ -755,7 +760,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.3.0"),
+            w!("AudioSwap 0.3.1"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

@@ -8,30 +8,55 @@ struct Cached {
     seq: u64,
     sent: Instant,
     packet: [u8; PACKET],
+    retried: bool,
 }
 
-pub(crate) struct History(Box<[Option<Cached>]>);
+pub(crate) struct History {
+    slots: Box<[Option<Cached>]>,
+    pub next: u64,
+}
 
 impl History {
     pub fn new() -> Self {
-        Self((0..LENGTH).map(|_| None).collect())
+        Self {
+            slots: (0..LENGTH).map(|_| None).collect(),
+            next: 0,
+        }
     }
 
     pub fn insert(&mut self, seq: u64, packet: [u8; PACKET], now: Instant) {
-        self.0[seq as usize % LENGTH] = Some(Cached {
+        self.next = seq + 1;
+        self.slots[seq as usize % LENGTH] = Some(Cached {
+            retried: false,
             seq,
             sent: now,
             packet,
         });
     }
 
+    // A packet already retried on UDP can still be part of the cutover.
+    // Copy only a contiguous suffix. Never replay a stale tail after a pause.
+    pub fn live(&self, from: u64, now: Instant, bytes: &mut Vec<u8>) {
+        let start = from.max(self.next.saturating_sub(MAX_LIVE as u64));
+        for n in start..self.next {
+            let item = self.slots[n as usize % LENGTH].as_ref();
+            if let Some(c) =
+                item.filter(|c| c.seq == n && now.saturating_duration_since(c.sent) < TTL)
+            {
+                bytes.extend_from_slice(&c.packet);
+            } else {
+                bytes.clear();
+            }
+        }
+    }
+
     // One resend at most. A stale request must never evict a newer slot.
     pub fn take(&mut self, seq: u64, now: Instant) -> Option<[u8; PACKET]> {
-        let slot = &mut self.0[seq as usize % LENGTH];
-        if slot.as_ref()?.seq != seq {
+        let cached = self.slots[seq as usize % LENGTH].as_mut()?;
+        if cached.seq != seq || cached.retried {
             return None;
         }
-        let cached = slot.take()?;
+        cached.retried = true;
         (now.saturating_duration_since(cached.sent) < TTL).then_some(cached.packet)
     }
 }
@@ -49,4 +74,26 @@ fn one_exact_retry_per_packet_with_expiry_and_wrap() {
     assert!(history.take(30, now).is_none());
     history.insert(1, [1; PACKET], now);
     assert!(history.take(1, now + TTL).is_none());
+}
+
+#[test]
+fn fallback_keeps_only_recent_authenticated_audio() {
+    let now = Instant::now();
+    let mut history = History::new();
+    let session = Session::new([3; 36]);
+    for n in 0..100 {
+        history.insert(n, session.seal(n, &[n as u8; PCM]), now);
+    }
+    assert!(history.take(98, now).is_some());
+    let mut bytes = Vec::new();
+    history.live(7, now, &mut bytes);
+    assert_eq!(bytes.len(), MAX_LIVE * PACKET);
+    for (n, packet) in (88..100).zip(bytes.as_chunks_mut::<PACKET>().0.iter_mut()) {
+        let (seq, pcm) = session.open(packet).unwrap();
+        assert_eq!(seq, n);
+        assert_eq!(pcm, [n as u8; PCM]);
+    }
+    bytes.clear();
+    history.live(90, now + TTL, &mut bytes);
+    assert!(bytes.is_empty());
 }
