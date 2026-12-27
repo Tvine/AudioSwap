@@ -37,7 +37,13 @@ impl History {
     // A packet already retried on UDP can still be part of the cutover.
     // Copy only a contiguous suffix. Never replay a stale tail after a pause.
     pub fn live(&self, from: u64, now: Instant, bytes: &mut Vec<u8>) {
-        let start = from.max(self.next.saturating_sub(MAX_LIVE as u64));
+        // Preserve the entire missed poll when feasible. For a longer outage
+        // jump back to 40 ms of fresh PCM instead of replaying the full cache.
+        let start = if self.next.saturating_sub(from) > MAX_LIVE as u64 {
+            self.next - 8
+        } else {
+            from
+        };
         for n in start..self.next {
             let item = self.slots[n as usize % LENGTH].as_ref();
             if let Some(c) =
@@ -87,8 +93,11 @@ fn fallback_keeps_only_recent_authenticated_audio() {
     assert!(history.take(98, now).is_some());
     let mut bytes = Vec::new();
     history.live(7, now, &mut bytes);
+    assert_eq!(bytes.len(), 8 * PACKET);
+    bytes.clear();
+    history.live(76, now, &mut bytes);
     assert_eq!(bytes.len(), MAX_LIVE * PACKET);
-    for (n, packet) in (88..100).zip(bytes.as_chunks_mut::<PACKET>().0.iter_mut()) {
+    for (n, packet) in (76..100).zip(bytes.as_chunks_mut::<PACKET>().0.iter_mut()) {
         let (seq, pcm) = session.open(packet).unwrap();
         assert_eq!(seq, n);
         assert_eq!(pcm, [n as u8; PCM]);
@@ -96,4 +105,31 @@ fn fallback_keeps_only_recent_authenticated_audio() {
     bytes.clear();
     history.live(90, now + TTL, &mut bytes);
     assert!(bytes.is_empty());
+}
+
+#[test]
+fn late_live_poll_keeps_every_packet_across_wasapi_batches() {
+    let base = Instant::now();
+    for delay_ms in (10..=120).step_by(10) {
+        let mut history = History::new();
+        let mut cursor = 0;
+        for round in 0..50 {
+            let time = base + Duration::from_millis(delay_ms * round);
+            for k in 0..delay_ms / 5 {
+                let seq = cursor + k;
+                history.insert(
+                    seq,
+                    [seq as u8; PACKET],
+                    time + Duration::from_millis((k / 2) * 10),
+                );
+            }
+            let mut bytes = Vec::new();
+            history.live(cursor, time + Duration::from_millis(delay_ms), &mut bytes);
+            assert_eq!(bytes.len(), PACKET * (delay_ms / 5) as usize);
+            for packet in bytes.as_chunks::<PACKET>().0 {
+                assert_eq!(packet[0], cursor as u8);
+                cursor += 1;
+            }
+        }
+    }
 }

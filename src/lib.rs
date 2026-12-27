@@ -34,8 +34,9 @@ pub const PORT: u16 = 48531;
 pub const PCM: usize = 960;
 pub const AUTO: u8 = 3;
 const MAX_RETRIES: usize = 8;
-// Bound a single catch-up response to 60 ms of live audio.
-const MAX_LIVE: usize = 12;
+// Tolerate a delayed poll even when Auto is already at 65 ms. This is a
+// response limit, not a prefill: available data is always returned immediately.
+const MAX_LIVE: usize = 24;
 const PACKET: usize = 8 + PCM + 16;
 const FIND: &[u8] = b"AudioSwap/1?";
 const SECOND: Duration = Duration::from_secs(1);

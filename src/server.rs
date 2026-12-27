@@ -302,7 +302,7 @@ impl Server {
                 if bytes.is_empty() {
                     send(&mut tls, &reply)?;
                 } else {
-                    // One TLS record for the response and its authenticated frames.
+                    // Write the response and its authenticated frames together.
                     let mut record = Vec::with_capacity(64 + bytes.len());
                     send(&mut record, &reply)?;
                     record.extend_from_slice(&bytes);
