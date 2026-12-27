@@ -1,3 +1,5 @@
+mod push;
+
 use super::*;
 use history::History;
 use rustls::{ServerConfig, ServerConnection, pki_types::PrivatePkcs8KeyDer};
@@ -11,6 +13,7 @@ pub struct Sender {
     history: Option<Arc<Mutex<History>>>,
     early_repair: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
+    ready: std::sync::mpsc::SyncSender<()>,
     pub app: Arc<App>,
     alive: Arc<AtomicBool>,
 }
@@ -26,6 +29,9 @@ impl Sender {
             cache.lock().unwrap().insert(id, bytes, Instant::now());
         }
         if self.live.load(Acquire) {
+            // There is no audio in this channel, just a coalesced wake-up.
+            // A sleeping or congested TCP connection must never block WASAPI.
+            let _ = self.ready.try_send(());
             return Ok(());
         }
         match self.udp.send(&bytes) {
@@ -178,6 +184,19 @@ impl Server {
         })
     }
 
+    fn report(&self, stat: Stats, mode: u8) {
+        self.app.mode.store(mode, Relaxed);
+        self.app.set(|s| {
+            s.mode = mode;
+            s.diagnostics = stat.diagnostics;
+            s.received = stat.received;
+            s.lost = stat.lost;
+            s.recovered = stat.recovered;
+            s.buffer = stat.buffer;
+            s.rtt = stat.rtt;
+        });
+    }
+
     fn connect(&self, mut tcp: TcpStream, ip: Ipv4Addr, capture: fn(Sender)) -> Result<()> {
         // Winsock inherits FIONBIO from our polling listener. TLS uses blocking
         // reads with deadlines, including while waiting for the first ClientHello.
@@ -234,8 +253,12 @@ impl Server {
         let early_repair = Arc::new(AtomicBool::new(false));
         // Older phones only understand the original Ready variant.
         let can_switch = join.retry_v1 && join.live_v1;
+        let can_push = can_switch && join.push_v1;
+        let (ready, wake) = std::sync::mpsc::sync_channel(1);
         let live = Arc::new(AtomicBool::new(false));
-        let reply = if can_switch {
+        let reply = if can_push {
+            Reply::ReadyPush
+        } else if can_switch {
             Reply::ReadyLive
         } else if join.retry_v1 {
             Reply::ReadyRetry
@@ -251,6 +274,7 @@ impl Server {
             seq: 0,
             history: history.clone(),
             live: live.clone(),
+            ready,
             early_repair: early_repair.clone(),
             repair: join.xor_pairs.then(repair::Encoder::new),
             app: self.app.clone(),
@@ -269,36 +293,43 @@ impl Server {
                 let mut reply = Reply::Pong;
                 bytes.clear();
                 if let Some(cache) = &history {
+                    if stat.live_from.is_none() {
+                        for &id in stat.retry.iter().take(MAX_RETRIES) {
+                            let packet = cache.lock().unwrap().take(id, Instant::now());
+                            if let Some(packet) = packet {
+                                if can_push {
+                                    // Return the cached ciphertext on the working
+                                    // path, even when UDP is completely blocked.
+                                    bytes.extend_from_slice(&packet);
+                                } else {
+                                    let _ = resend.send(&packet);
+                                }
+                            }
+                        }
+                    }
                     if can_switch {
                         // Do not hold the capture thread's lock across network I/O.
                         let cache = cache.lock().unwrap();
                         if let Some(from) = stat.live_from {
                             live.store(true, Release);
-                            cache.live(from, Instant::now(), &mut bytes);
+                            if !can_push {
+                                cache.live(from, Instant::now(), &mut bytes, MAX_LIVE);
+                            }
                         }
                         reply = Reply::Live {
                             next: cache.next,
                             count: (bytes.len() / PACKET) as u8,
                         };
                     }
-                    for &id in stat.retry.iter().take(MAX_RETRIES) {
-                        let packet = cache.lock().unwrap().take(id, Instant::now());
-                        if let Some(packet) = packet {
-                            // A retry is best effort. Never block capture on the network.
-                            let _ = resend.send(&packet);
-                        }
-                    }
                 }
-                self.app.mode.store(mode, Relaxed);
-                self.app.set(|s| {
-                    s.mode = mode;
-                    s.diagnostics = stat.diagnostics;
-                    s.received = stat.received;
-                    s.lost = stat.lost;
-                    s.recovered = stat.recovered;
-                    s.buffer = stat.buffer;
-                    s.rtt = stat.rtt;
-                });
+                let from = stat.live_from;
+                self.report(stat, mode);
+                if can_push
+                    && let Some(from) = from
+                    && let Some(cache) = &history
+                {
+                    return self.push_audio(&mut tls, &id, cache, &wake, from, bytes);
+                }
                 if bytes.is_empty() {
                     send(&mut tls, &reply)?;
                 } else {
@@ -433,7 +464,9 @@ mod tests {
         let after = phone.status();
         println!("UDP disrupted at 48, after fallback: {after:?}");
         assert_eq!(after.lost, at_switch.lost);
-        assert!(after.lost > 0);
+        // The entire blackout can now fit in the history. In that case
+        // there need not be a single missing sequence at cutover.
+        assert!(after.received > 48 + 80);
         assert!(
             after.connected && after.code.is_empty() && pc.status().diagnostics.unwrap().reliable
         );

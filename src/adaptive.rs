@@ -3,8 +3,19 @@
 use super::*;
 use std::collections::VecDeque;
 
+const LIMIT: usize = 512;
 const STEP: Duration = Duration::from_millis(500);
 const WINDOW: Duration = Duration::from_secs(2);
+
+pub(crate) fn floor_ms(frames: u32) -> u32 {
+    (20 + 5 * frames.div_ceil(240)).clamp(25, 65)
+}
+
+// A callback can need a whole burst at once. The existing floor already
+// covers 20 ms above that burst, including a normal 10 ms WASAPI batch.
+fn reserve(floor: u32, late: u32) -> u32 {
+    (floor + late.saturating_sub(10).div_ceil(5) * 5).min(65)
+}
 
 pub(crate) struct Adaptive {
     last: Option<(u64, Instant)>,
@@ -14,19 +25,26 @@ pub(crate) struct Adaptive {
     pub jitter: u32,
     pub target: u32,
     interrupted: bool,
+    last_shortage: Option<Instant>,
 }
 
 impl Adaptive {
     pub fn new(now: Instant) -> Self {
         Self {
             last: None,
-            samples: VecDeque::with_capacity(400),
+            samples: VecDeque::with_capacity(LIMIT),
             check: now,
             stable: now,
             jitter: 0,
             target: 35,
             interrupted: false,
+            last_shortage: None,
         }
+    }
+
+    pub fn resuming(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|(_, t)| now.saturating_duration_since(t) >= Duration::from_millis(150))
     }
 
     pub fn note(&mut self, seq: u64, now: Instant) {
@@ -41,6 +59,9 @@ impl Adaptive {
                 // Ignore sub-ms scheduling noise and the normal 10 ms WASAPI
                 // cadence (two 5 ms packets often arrive together).
                 let late = (elapsed.saturating_sub(expected).saturating_sub(5000) + 500) / 1000;
+                if self.samples.len() == LIMIT {
+                    self.samples.pop_front();
+                }
                 self.samples.push_back((now, late as u32));
             } else {
                 // A stopped source has no delivery clock.
@@ -54,6 +75,30 @@ impl Adaptive {
 
     pub fn interrupt(&mut self) {
         self.interrupted = true;
+    }
+
+    pub fn starved(&mut self, now: Instant, floor: u32) {
+        // A bridge and the underrun that follows it can be the same incident.
+        if self
+            .last_shortage
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(100))
+        {
+            return;
+        }
+        self.last_shortage = Some(now);
+        // A real short underrun is an opportunity to refill. Waiting for the
+        // next 500 ms estimator tick would restart on the same shallow queue.
+        let worst = self
+            .samples
+            .iter()
+            .rev()
+            .take_while(|(t, _)| now.saturating_duration_since(*t) <= STEP)
+            .map(|&(_, lag)| lag)
+            .max()
+            .unwrap_or(0);
+        self.target = (self.target + 5).min(65).max(reserve(floor, worst));
+        self.stable = now;
+        self.interrupted = false;
     }
 
     pub fn update(&mut self, now: Instant, floor: u32) {
@@ -77,12 +122,25 @@ impl Adaptive {
             self.jitter = 0;
             return;
         }
+        let mut repeated = 0;
         if !self.samples.is_empty() {
-            let mut lags: Vec<_> = self.samples.iter().map(|(_, ms)| *ms).collect();
+            let mut scratch = [0; LIMIT];
+            let lags = &mut scratch[..self.samples.len()];
+            for (dst, (_, ms)) in lags.iter_mut().zip(self.samples.iter()) {
+                *dst = *ms;
+            }
             let index = (lags.len() - 1) * 99 / 100;
             self.jitter = *lags.select_nth_unstable(index).1;
+            // P99 on 400 packets ignores several isolated stalls. Two peaks
+            // in the same window warrant a reserve even when P99 is small.
+            if lags.len() > 1 {
+                let second = lags.len() - 2;
+                repeated = *lags.select_nth_unstable(second).1;
+            }
         }
-        let needed = (floor + self.jitter.saturating_sub(1).div_ceil(5) * 5).min(65);
+        let needed = (floor + self.jitter.saturating_sub(1).div_ceil(5) * 5)
+            .max(reserve(floor, repeated))
+            .min(65);
         if self.interrupted || self.target < needed {
             self.target = (self.target + 5).min(65);
             self.stable = now;

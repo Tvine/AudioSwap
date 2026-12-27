@@ -36,7 +36,8 @@ impl History {
 
     // A packet already retried on UDP can still be part of the cutover.
     // Copy only a contiguous suffix. Never replay a stale tail after a pause.
-    pub fn live(&self, from: u64, now: Instant, bytes: &mut Vec<u8>) {
+    pub fn live(&self, from: u64, now: Instant, bytes: &mut Vec<u8>, limit: usize) -> u64 {
+        bytes.clear();
         // Preserve the entire missed poll when feasible. For a longer outage
         // jump back to 40 ms of fresh PCM instead of replaying the full cache.
         let start = if self.next.saturating_sub(from) > MAX_LIVE as u64 {
@@ -45,6 +46,10 @@ impl History {
             from
         };
         for n in start..self.next {
+            // A partial window must resume at the first unsent packet.
+            if bytes.len() / PACKET == limit {
+                return n;
+            }
             let item = self.slots[n as usize % LENGTH].as_ref();
             if let Some(c) =
                 item.filter(|c| c.seq == n && now.saturating_duration_since(c.sent) < TTL)
@@ -54,6 +59,7 @@ impl History {
                 bytes.clear();
             }
         }
+        self.next
     }
 
     // One resend at most. A stale request must never evict a newer slot.
@@ -92,10 +98,10 @@ fn fallback_keeps_only_recent_authenticated_audio() {
     }
     assert!(history.take(98, now).is_some());
     let mut bytes = Vec::new();
-    history.live(7, now, &mut bytes);
+    history.live(7, now, &mut bytes, MAX_LIVE);
     assert_eq!(bytes.len(), 8 * PACKET);
     bytes.clear();
-    history.live(76, now, &mut bytes);
+    history.live(76, now, &mut bytes, MAX_LIVE);
     assert_eq!(bytes.len(), MAX_LIVE * PACKET);
     for (n, packet) in (76..100).zip(bytes.as_chunks_mut::<PACKET>().0.iter_mut()) {
         let (seq, pcm) = session.open(packet).unwrap();
@@ -103,7 +109,7 @@ fn fallback_keeps_only_recent_authenticated_audio() {
         assert_eq!(pcm, [n as u8; PCM]);
     }
     bytes.clear();
-    history.live(90, now + TTL, &mut bytes);
+    history.live(90, now + TTL, &mut bytes, MAX_LIVE);
     assert!(bytes.is_empty());
 }
 
@@ -124,7 +130,12 @@ fn late_live_poll_keeps_every_packet_across_wasapi_batches() {
                 );
             }
             let mut bytes = Vec::new();
-            history.live(cursor, time + Duration::from_millis(delay_ms), &mut bytes);
+            history.live(
+                cursor,
+                time + Duration::from_millis(delay_ms),
+                &mut bytes,
+                MAX_LIVE,
+            );
             assert_eq!(bytes.len(), PACKET * (delay_ms / 5) as usize);
             for packet in bytes.as_chunks::<PACKET>().0 {
                 assert_eq!(packet[0], cursor as u8);
@@ -132,4 +143,24 @@ fn late_live_poll_keeps_every_packet_across_wasapi_batches() {
             }
         }
     }
+}
+
+#[test]
+fn partial_credit_preserves_order_without_growing_the_backlog() {
+    let now = Instant::now();
+    let mut history = History::new();
+    for seq in 0..50 {
+        history.insert(seq, [seq as u8; PACKET], now);
+    }
+    let mut bytes = Vec::new();
+    let next = history.live(30, now, &mut bytes, 2);
+    assert_eq!(next, 32);
+    assert_eq!(bytes.len(), 2 * PACKET);
+    assert_eq!(bytes[PACKET], 31);
+    assert_eq!(history.live(next, now, &mut bytes, MAX_LIVE), 50);
+    assert_eq!(bytes[0], 32);
+    // When seriously behind, skip stale data and deliver only the fresh suffix.
+    assert_eq!(history.live(0, now, &mut bytes, 3), 45);
+    assert_eq!(bytes.len(), 3 * PACKET);
+    assert_eq!(bytes[0], 42);
 }

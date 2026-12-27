@@ -1,3 +1,5 @@
+mod playout;
+
 use super::*;
 use audio::{Queue, Renderer, Ring};
 use server::{Sender, Server};
@@ -43,29 +45,47 @@ fn reorder_loss_and_replay() {
 
 #[test]
 fn clock_drift_30_minutes() {
+    clock_drift(30 * 60);
+}
+
+#[test]
+#[ignore = "52 simulated hours, including two frame-counter wraps"]
+fn clock_drift_52_hours() {
+    clock_drift(52 * 3600);
+}
+
+fn clock_drift(seconds: u64) {
     let ring = Ring::new(App::new(PathBuf::new()));
     let mut queue = Queue::new(ring.clone());
     let mut renderer = Renderer::default();
     let mut out = [0; 482];
     let start = Instant::now();
-    for n in 0..360000 {
+    for n in 0..seconds * 200 {
         let now = start + Duration::from_millis(n * 5);
         queue.push_at(n, &[20; PCM], now);
         queue.tick(now);
-        // Receiver first faster, then slower by about 200 ppm.
+        // Switch between clocks about 200 ppm faster and slower every 15 minutes.
         let count = if n % 20 != 0 {
             480
-        } else if n < 180000 {
+        } else if (n / 180000).is_multiple_of(2) {
             482
         } else {
             478
         };
         renderer.render_at(&ring, &mut out[..count], now);
         if n > 100 {
-            assert!((600..3000).contains(&ring.queued()));
+            assert!((600..3000).contains(&ring.queued()), "at packet {n}");
+            assert!(
+                out[..count].iter().all(|&sample| sample > 4500),
+                "at packet {n}"
+            );
         }
     }
     assert_eq!(ring.target.load(Relaxed), 25);
+    assert_eq!(
+        (queue.received, queue.lost, queue.overflows),
+        (seconds * 200, 0, 0)
+    );
     assert_eq!(queue.diagnostics(true).underruns, 0);
     for (mode, ms) in [(0, 15), (2, 105), (1, 35)] {
         ring.app.mode.store(mode, Relaxed);
@@ -181,7 +201,7 @@ fn signal(seq: u64) -> [u8; PCM] {
 fn one_percent_single_packet_loss() {
     // Drop exactly 100 of 10,000 audio packets, rotating the position in each group.
     // Use real encrypted datagrams, deliver in WASAPI-sized batches and render between them.
-    for mode in 0..=2 {
+    for mode in 0..=AUTO {
         let ring = Ring::new(App::new(PathBuf::new()));
         ring.app.mode.store(mode, Relaxed);
         let mut queue = Queue::new(ring.clone());
@@ -190,21 +210,28 @@ fn one_percent_single_packet_loss() {
         let mut out = [0; 480];
         let key = Session::new([41 + mode; 36]);
         let mut silent = 0;
+        // The entire run represents 50 seconds of playback regardless of
+        // how long the host scheduler preempts the test process.
+        let start = Instant::now();
         for n in 0..10_000 {
+            let time = start + Duration::from_millis(n / 2 * 10);
             let frame = signal(n);
             let mut datagram = key.seal(n, &frame);
             if n % 100 != 48 + (n / 100) % 4 {
                 let (id, pcm) = key.open(&mut datagram).unwrap();
-                queue.push(id, pcm);
+                queue.push_at(id, pcm, time);
             }
-            if let Some((id, data)) = encoder.push(n, &frame, mode == 0) {
+            if let Some((id, data)) =
+                encoder.push(n, &frame, repair::early(mode, ring.target.load(Relaxed)))
+            {
                 let mut wire = key.seal(id, &data);
                 let (seq, pcm) = key.open(&mut wire).unwrap();
-                queue.push(seq, pcm);
+                queue.push_at(seq, pcm, time);
             }
             if n % 2 == 1 {
-                for _ in 0..2 {
-                    renderer.render(&ring, &mut out);
+                queue.tick(time);
+                for i in 0..2 {
+                    renderer.render_at(&ring, &mut out, time + Duration::from_millis(i * 5));
                     if n >= 32 && out == [0; 480] {
                         silent += 1;
                     }
@@ -249,7 +276,7 @@ fn unrecoverable_gap_is_counted_and_duplicate_parity_ignored() {
 fn legacy_protocol_omits_repair_capability() {
     let join: Join =
         serde_json::from_str(r#"{"phone":"Android","port":48532,"token":"test"}"#).unwrap();
-    assert!(!join.xor_pairs && !join.retry_v1 && !join.live_v1);
+    assert!(!join.xor_pairs && !join.retry_v1 && !join.live_v1 && !join.push_v1);
     let stats: Stats =
         serde_json::from_str(r#"{"mode":1,"received":10,"lost":2,"buffer":35,"rtt":4}"#).unwrap();
     assert_eq!(stats.recovered, 0);
@@ -443,11 +470,14 @@ fn retry_queue_backpressure_does_not_spend_a_request() {
     let t = Instant::now();
     let ms = Duration::from_millis(1);
     q.push_at(1, &signal(1), t);
-    wake.send(Vec::new()).unwrap();
+    wake.send(audio::Request::Wake).unwrap();
     q.request_missing(t + ms, 5, &wake);
-    assert!(read.recv().unwrap().is_empty());
+    assert!(matches!(read.recv().unwrap(), audio::Request::Wake));
     q.request_missing(t + 2 * ms, 5, &wake);
-    assert_eq!(read.try_recv().unwrap()[0].0, 0);
+    let audio::Request::Retry(batch) = read.try_recv().unwrap() else {
+        panic!("no retry")
+    };
+    assert_eq!(batch[0].0, 0);
     q.request_missing(t + 3 * ms, 5, &wake);
     assert!(read.try_recv().is_err());
 }

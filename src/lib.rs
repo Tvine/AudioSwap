@@ -118,6 +118,10 @@ impl App {
 
     pub fn stop(&self) {
         self.stopped.store(true, Release);
+        self.close_control();
+    }
+
+    fn close_control(&self) {
         if let Some(tcp) = self.socket.lock().unwrap().take() {
             let _ = tcp.shutdown(std::net::Shutdown::Both);
         }
@@ -206,6 +210,8 @@ struct Join {
     retry_v1: bool,
     #[serde(default)]
     live_v1: bool,
+    #[serde(default)]
+    push_v1: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -214,6 +220,8 @@ enum Reply {
     Ready,
     ReadyRetry,
     ReadyLive,
+    ReadyPush,
+    Flow { next: u64, count: u8, ack: bool },
     Live { next: u64, count: u8 },
     Pong,
 }

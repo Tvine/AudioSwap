@@ -1,6 +1,8 @@
+mod push;
+
 use super::*;
 use anyhow::Context;
-use audio::{Queue, Ring};
+use audio::{Queue, Request, Ring};
 use rustls::{ClientConfig, RootCertStore};
 use std::{io::ErrorKind, sync::atomic::AtomicU64};
 
@@ -119,6 +121,7 @@ type Control = StreamOwned<ClientConnection, TcpStream>;
 struct Features {
     retry: bool,
     live: bool,
+    push: bool,
 }
 
 fn join(
@@ -190,7 +193,7 @@ fn join(
         hex::encode(random()?)
     };
     let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context(JoinIssue::AudioPort)?;
-    udp.set_read_timeout(Some(Duration::from_millis(70)))?;
+    udp.set_read_timeout(Some(UDP_CHECK))?;
     send(
         &mut tls,
         &Join {
@@ -200,6 +203,7 @@ fn join(
             xor_pairs: true,
             retry_v1: true,
             live_v1: true,
+            push_v1: true,
         },
     )
     .context(JoinIssue::Request)?;
@@ -213,7 +217,8 @@ fn join(
         reply = receive(&mut tls).context(JoinIssue::Confirm)?;
         tls.sock.set_read_timeout(Some(4 * SECOND))?;
     }
-    let live = matches!(reply, Reply::ReadyLive);
+    let push = matches!(reply, Reply::ReadyPush);
+    let live = push || matches!(reply, Reply::ReadyLive);
     let retry_enabled = live || matches!(reply, Reply::ReadyRetry);
     if !retry_enabled && !matches!(reply, Reply::Ready) {
         bail!(JoinIssue::Denied)
@@ -235,6 +240,7 @@ fn join(
         Features {
             retry: retry_enabled,
             live,
+            push,
         },
     ))
 }
@@ -244,44 +250,136 @@ pub trait Output {
 }
 impl Output for Arc<Ring> {}
 
-// Sample actual uncorrected loss and short playout interruptions, not the
-// cumulative loss percentage. An isolated burst should not switch transports.
+// Watch new loss, brief playout interruptions and sustained reliance on
+// repairs. A high cumulative loss percentage by itself cannot cause a switch.
+const UDP_CHECK: Duration = Duration::from_millis(40);
+const CHECK_EARLY: Duration = Duration::from_millis(16);
+const FAILOVER: Duration = Duration::from_millis(80);
+
+enum Batch {
+    Repair(Vec<u8>),
+    Stream(Vec<u8>),
+}
+
+impl Batch {
+    fn deliver(self, session: &Session, queue: &mut Queue, ring: &Ring) {
+        let now = Instant::now();
+        let ordered = matches!(self, Self::Stream(_));
+        let (Self::Repair(mut bytes) | Self::Stream(mut bytes)) = self;
+        for (i, packet) in bytes.as_chunks_mut::<PACKET>().0.iter_mut().enumerate() {
+            if let Some((seq, pcm)) = session.open(packet) {
+                if ordered && i == 0 {
+                    queue.resume_at(seq, now);
+                } else if !ordered && seq >= queue.cursor() {
+                    ring.mark_requested(seq);
+                }
+                queue.push_at(seq, pcm, now);
+            }
+        }
+    }
+}
+
 struct Health {
     last_bad: [Option<Instant>; 3],
     previous: (u64, u32),
+    repairs: (u64, Instant),
     frontier: u64,
     progress: Instant,
+    probe: Option<(Instant, u64)>,
 }
 impl Health {
     fn new(now: Instant) -> Self {
         Self {
             last_bad: [None; 3],
             previous: (0, 0),
+            repairs: (0, now),
             frontier: 0,
             progress: now,
+            probe: None,
         }
     }
-    fn failing(&mut self, now: Instant, q: &Queue, sent: u64) -> bool {
-        let frontier = q.frontier();
-        if frontier != self.frontier {
+
+    fn observe(&mut self, now: Instant, frontier: u64) {
+        if frontier > self.frontier {
             self.frontier = frontier;
             self.progress = now;
+            self.probe = None;
         }
+    }
+
+    // Before deciding whether to switch transports, use the working TLS
+    // path to bridge a short UDP blackout. Probe again only after receiving
+    // new audio. A paused source costs a single additional status exchange.
+    fn should_probe(&self, now: Instant, push: bool, from: u64) -> bool {
+        let age = now.saturating_duration_since(self.progress);
+        match self.probe {
+            None => age >= if push { CHECK_EARLY } else { UDP_CHECK },
+            Some((time, cursor)) => {
+                push && age < FAILOVER
+                    && from > cursor
+                    && now.saturating_duration_since(time) >= Duration::from_millis(10)
+            }
+        }
+    }
+
+    fn timeout(&self, now: Instant, push: bool, waiting: bool) -> Duration {
+        if waiting
+            || (push
+                && self.probe.is_some()
+                && now.saturating_duration_since(self.progress) < FAILOVER)
+        {
+            Duration::from_millis(1)
+        } else if push && self.probe.is_none() {
+            CHECK_EARLY
+        } else {
+            UDP_CHECK
+        }
+    }
+
+    fn stalled(&self, now: Instant, sent: u64) -> bool {
         // A stopped Windows source has no new sequence numbers. Require proof
         // of transmission over TLS before treating silence as a UDP outage.
-        if sent.saturating_sub(frontier) >= 4
-            && now.duration_since(self.progress) >= Duration::from_millis(220)
-        {
-            return true;
-        }
+        sent.saturating_sub(self.frontier) >= 4
+            && now.saturating_duration_since(self.progress) >= FAILOVER
+    }
+
+    fn repeating(&mut self, now: Instant, q: &Queue) -> bool {
         let current = (q.lost, q.diagnostics(true).underruns);
-        if current == self.previous {
+        // Repeatedly repairing many packets via TLS is a sign that UDP
+        // is unusable, even if the repairs have arrived just in time.
+        let (base, start) = self.repairs;
+        let recent = now.saturating_duration_since(start) <= SECOND;
+        let pressure = recent && q.after_request.saturating_sub(base) >= MAX_RETRIES as u64;
+        if pressure || !recent {
+            self.repairs = (q.after_request, now);
+        }
+        if current == self.previous && !pressure {
             return false;
         }
         self.previous = current;
         self.last_bad.rotate_left(1);
         self.last_bad[2] = Some(now);
         self.last_bad[0].is_some_and(|start| now.duration_since(start) <= 4 * SECOND)
+    }
+}
+
+fn stats(app: &App, retry_enabled: bool, live_from: Option<u64>, retry: Vec<u64>) -> Stats {
+    let stat = app.status();
+    let mode = app.mode.load(Relaxed);
+    Stats {
+        mode: if !retry_enabled && mode == AUTO {
+            1
+        } else {
+            mode
+        },
+        received: stat.received,
+        lost: stat.lost,
+        recovered: stat.recovered,
+        buffer: stat.buffer,
+        rtt: stat.rtt,
+        diagnostics: stat.diagnostics.filter(|_| retry_enabled),
+        retry,
+        live_from,
     }
 }
 
@@ -300,7 +398,7 @@ fn stream<P: Output>(
     let mut queue = Queue::new(ring.clone());
     let mut buf = [0; PACKET + 1];
     let rtt = std::sync::atomic::AtomicU32::new(8);
-    let (wake, requests) = std::sync::mpsc::sync_channel::<audio::RetryBatch>(2);
+    let (wake, requests) = std::sync::mpsc::sync_channel::<Request>(2);
     let switch = AtomicU64::new(u64::MAX);
     let sent = AtomicU64::new(0);
     // Capacity one prevents a slow receiver from accumulating stale batches.
@@ -313,43 +411,32 @@ fn stream<P: Output>(
         // A retry wakes the control thread immediately. No TCP operation is
         // ever performed on the UDP receiver or the audio callback thread.
         let heartbeat = scope.spawn(move || -> Result<()> {
-            let mut pending = Vec::new();
+            let mut pending = Request::Wake;
             let mut live_from = None;
             let mut last_audio = Instant::now();
             while app.running() {
-                let stat = app.status();
-                let mode = app.mode.load(Relaxed);
                 let start = Instant::now();
                 let from = request.load(Acquire);
                 if live_from.is_none() && from != u64::MAX {
                     live_from = Some(from);
                 }
-                if live_from.is_some() {
-                    pending.clear();
+                let retry = match pending {
+                    Request::Retry(batch) if live_from.is_none() => batch
+                        .into_iter()
+                        .filter_map(|(id, deadline)| (deadline > start).then_some(id))
+                        .inspect(|&id| feedback.mark_requested(id))
+                        .collect(),
+                    Request::Probe(seq) if live_from.is_none() && features.push => {
+                        (seq..seq.saturating_add(MAX_RETRIES as u64)).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                send(&mut tls, &stats(app, retry_enabled, live_from, retry))?;
+                if features.push
+                    && let Some(from) = live_from
+                {
+                    return push::receive_audio(&mut tls, app, from, start, batches);
                 }
-                let retry = pending
-                    .drain(..)
-                    .filter_map(|(id, deadline)| (deadline > start).then_some(id))
-                    .inspect(|&id| feedback.mark_requested(id))
-                    .collect();
-                send(
-                    &mut tls,
-                    &Stats {
-                        mode: if !retry_enabled && mode == AUTO {
-                            1
-                        } else {
-                            mode
-                        },
-                        received: stat.received,
-                        lost: stat.lost,
-                        recovered: stat.recovered,
-                        buffer: stat.buffer,
-                        rtt: stat.rtt,
-                        diagnostics: stat.diagnostics.filter(|_| retry_enabled),
-                        retry,
-                        live_from,
-                    },
-                )?;
                 match receive::<Reply>(&mut tls)? {
                     Reply::Pong if !features.live => (),
                     Reply::Live { next, count } if features.live => {
@@ -362,13 +449,18 @@ fn stream<P: Output>(
                                 let mut bytes = vec![0; PACKET * count];
                                 tls.read_exact(&mut bytes)?;
                                 last_audio = Instant::now();
-                                if batches.send(bytes).is_err() {
+                                if batches.send(Batch::Stream(bytes)).is_err() {
                                     break;
                                 }
                             }
                             live_from = Some(next);
-                        } else {
-                            ensure!(count == 0);
+                        } else if count > 0 {
+                            ensure!(features.push && count <= MAX_RETRIES);
+                            let mut bytes = vec![0; PACKET * count];
+                            tls.read_exact(&mut bytes)?;
+                            if batches.send(Batch::Repair(bytes)).is_err() {
+                                break;
+                            }
                         }
                     }
                     _ => bail!("Неверный ответ ПК"),
@@ -387,7 +479,7 @@ fn stream<P: Output>(
                 match requests.recv_timeout(timeout) {
                     Ok(batch) => pending = batch,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending = Request::Wake,
                 }
             }
             Ok(())
@@ -397,25 +489,18 @@ fn stream<P: Output>(
             let mut opened = Instant::now();
             let mut next_open = opened;
             let mut reopen = 0;
-            let mut waiting = false;
+            let mut timeout = if features.push {
+                CHECK_EARLY
+            } else {
+                UDP_CHECK
+            };
+            udp.set_read_timeout(Some(timeout))?;
             let mut health = Health::new(last);
             let mut reliable = false;
             while app.running() && !heartbeat.is_finished() {
                 if reliable {
                     match audio_rx.recv_timeout(Duration::from_millis(70)) {
-                        Ok(mut bytes) => {
-                            let now = Instant::now();
-                            for (i, packet) in
-                                bytes.as_chunks_mut::<PACKET>().0.iter_mut().enumerate()
-                            {
-                                if let Some((seq, pcm)) = session.open(packet) {
-                                    if i == 0 {
-                                        queue.resume_at(seq, now);
-                                    }
-                                    queue.push_at(seq, pcm, now);
-                                }
-                            }
-                        }
+                        Ok(batch) => batch.deliver(&session, &mut queue, &ring),
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
                     }
@@ -423,6 +508,14 @@ fn stream<P: Output>(
                     match udp.recv_from(&mut buf) {
                         Ok((size, from)) if from.ip() == ip => {
                             if let Some((seq, pcm)) = session.open(&mut buf[..size]) {
+                                // Only an authenticated UDP packet proves this
+                                // path is alive. TLS repairs must not reset it.
+                                let frontier = if seq & repair::REPAIR == 0 {
+                                    seq + 1
+                                } else {
+                                    (seq & !repair::REPAIR) + 3
+                                };
+                                health.observe(Instant::now(), frontier);
                                 queue.push(seq, pcm)
                             }
                         }
@@ -436,21 +529,46 @@ fn stream<P: Output>(
                         }
                         _ => {}
                     }
+                    if features.push
+                        && let Ok(batch) = audio_rx.try_recv()
+                    {
+                        batch.deliver(&session, &mut queue, &ring);
+                    }
                 }
                 let now = Instant::now();
                 queue.tick(now);
+                if features.live && !reliable {
+                    if health.stalled(now, sent.load(Acquire))
+                        || (now.duration_since(last) >= Duration::from_millis(50)
+                            && health.repeating(now, &queue))
+                    {
+                        // Latch until this session ends. Probing a broken UDP
+                        // path periodically would reintroduce the stutter.
+                        reliable = true;
+                        switch.store(queue.cursor(), Release);
+                        let _ = wake.try_send(Request::Wake);
+                    } else if health.should_probe(now, features.push, queue.frontier()) {
+                        let request = if features.push {
+                            Request::Probe(queue.frontier())
+                        } else {
+                            Request::Wake
+                        };
+                        if wake.try_send(request).is_ok() {
+                            health.probe = Some((now, queue.frontier()));
+                        }
+                    }
+                }
                 if retry_enabled && !reliable && queue.waiting() {
                     queue.request_missing(now, rtt.load(Relaxed), &wake);
                 }
-                if !reliable && waiting != queue.waiting() {
-                    waiting = queue.waiting();
-                    udp.set_read_timeout(Some(Duration::from_millis(if waiting {
-                        1
-                    } else {
-                        70
-                    })))?;
+                if !reliable {
+                    let desired = health.timeout(now, features.push, queue.waiting());
+                    if timeout != desired {
+                        timeout = desired;
+                        udp.set_read_timeout(Some(timeout))?;
+                    }
                 }
-                if last.elapsed() >= Duration::from_millis(50) {
+                if now.duration_since(last) >= Duration::from_millis(50) {
                     if let Some(output) = player.as_mut()
                         && !ring.disconnected.load(Acquire)
                     {
@@ -473,14 +591,6 @@ fn stream<P: Output>(
                         player = open(ring.clone()).ok();
                         next_open = now + Duration::from_millis(150);
                     }
-                    if features.live && !reliable && health.failing(now, &queue, sent.load(Acquire))
-                    {
-                        // Latch until this session ends. Probing a broken UDP
-                        // path periodically would reintroduce the stutter.
-                        reliable = true;
-                        switch.store(queue.cursor(), Release);
-                        let _ = wake.try_send(Vec::new());
-                    }
                     app.set(|s| {
                         s.diagnostics = Some(Diagnostics {
                             reliable,
@@ -500,6 +610,8 @@ fn stream<P: Output>(
         })();
         drop(audio_rx);
         drop(wake);
+        // An output failure must interrupt the TLS reader even on a silent PC.
+        app.close_control();
         let _ = heartbeat.join();
         result
     })
@@ -608,19 +720,85 @@ mod tests {
         let mut health = Health::new(start);
         let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
         q.push_at(0, &[1; PCM], start);
-        assert!(!health.failing(start, &q, 1));
+        assert!(!health.repeating(start, &q));
         q.lost = 400;
-        assert!(!health.failing(start + SECOND, &q, 1));
+        assert!(!health.repeating(start + SECOND, &q));
         for n in 2..12 {
-            assert!(!health.failing(start + n * SECOND, &q, 1));
+            assert!(!health.repeating(start + n * SECOND, &q));
         }
         for n in 12..15 {
             q.lost += 1;
-            assert_eq!(health.failing(start + n * SECOND, &q, 1), n == 14);
+            assert_eq!(health.repeating(start + n * SECOND, &q), n == 14);
         }
         let mut quiet = Health::new(start);
-        assert!(!quiet.failing(start, &q, 1));
-        assert!(!quiet.failing(start + Duration::from_millis(100), &q, 50));
-        assert!(quiet.failing(start + Duration::from_millis(250), &q, 50));
+        quiet.observe(start, q.frontier());
+        assert!(!quiet.should_probe(start, false, 1));
+        assert!(quiet.should_probe(start + UDP_CHECK, false, 1));
+        quiet.probe = Some((start + UDP_CHECK, 1));
+        assert!(!quiet.should_probe(start + 2 * SECOND, false, 1));
+        assert!(!quiet.stalled(start + 2 * SECOND, q.frontier()));
+        assert!(!quiet.stalled(start + UDP_CHECK, 50));
+        assert!(quiet.stalled(start + 2 * UDP_CHECK, 50));
+        quiet.observe(start + 2 * UDP_CHECK, 51);
+        assert!(!quiet.stalled(start + 3 * UDP_CHECK, 51));
+        assert!(quiet.should_probe(start + 3 * UDP_CHECK, false, 51));
+    }
+
+    #[test]
+    fn early_repairs_do_not_hide_udp_outages_or_keep_polling_a_paused_source() {
+        let start = Instant::now();
+        let mut h = Health::new(start);
+        h.observe(start, 60);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!h.should_probe(at(10), true, 60));
+        assert!(h.should_probe(at(17), true, 60));
+        h.probe = Some((at(17), 60));
+        assert!(!h.should_probe(at(25), true, 64));
+        assert!(h.should_probe(at(28), true, 64));
+        assert!(!h.should_probe(at(55), true, 60));
+        h.observe(at(60), 57); // stale UDP, no clock reset
+        assert!(h.stalled(at(80), 76));
+        assert!(!h.stalled(at(800), 60));
+        assert!(!h.should_probe(at(800), true, 60));
+        assert_eq!(h.timeout(at(800), true, false), UDP_CHECK);
+        h.observe(at(810), 77);
+        assert!(!h.stalled(at(815), 78));
+        assert_eq!(h.timeout(at(815), true, false), CHECK_EARLY);
+    }
+
+    #[test]
+    fn intermittent_repair_does_not_trigger_a_switch_but_continuous_repair_does() {
+        let start = Instant::now();
+        let mut h = Health::new(start);
+        let mut q = Queue::new(Ring::new(App::new(PathBuf::new())));
+        for n in 1..=16 {
+            q.after_request += 1;
+            assert!(!h.repeating(start + Duration::from_millis(n * 500), &q));
+        }
+        for n in 1..=3 {
+            q.after_request += MAX_RETRIES as u64;
+            assert_eq!(
+                h.repeating(start + Duration::from_millis(8000 + n * 100), &q),
+                n == 3
+            );
+        }
+    }
+
+    #[test]
+    fn tls_repair_is_unordered_and_never_skips_an_earlier_hole() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::new(ring.clone());
+        let session = Session::new([2; 36]);
+        let packet = |seq| session.seal(seq, &[seq as u8; PCM]).to_vec();
+        q.push(3, &[3; PCM]);
+        Batch::Repair([packet(2), packet(0)].concat()).deliver(&session, &mut q, &ring);
+        assert_eq!((q.cursor(), q.lost, q.after_request), (1, 0, 1));
+        Batch::Repair([packet(0), packet(1), packet(2)].concat()).deliver(&session, &mut q, &ring);
+        assert_eq!(
+            (q.cursor(), q.lost, q.received, q.recovered, q.after_request),
+            (4, 0, 1, 3, 3)
+        );
+        Batch::Stream([packet(6), packet(7)].concat()).deliver(&session, &mut q, &ring);
+        assert_eq!((q.cursor(), q.lost, q.received, q.recovered), (8, 2, 3, 3));
     }
 }
