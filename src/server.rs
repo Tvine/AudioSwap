@@ -21,34 +21,34 @@ impl Sender {
     pub fn running(&self) -> bool {
         self.app.running() && self.alive.load(Acquire)
     }
-    fn transmit(&self, id: u64, pcm: &repair::Block) -> Result<()> {
+    fn transmit(&self, id: u64, pcm: &repair::Block) {
         let bytes = self.session.seal(id, pcm);
         if id & repair::REPAIR == 0
             && let Some(cache) = &self.history
         {
             cache.lock().unwrap().insert(id, bytes, Instant::now());
+            // Coalesced notification for a parked probe or TCP playback.
+            // No audio goes into this channel. Never wait on the network.
+            let _ = self.ready.try_send(());
         }
         if self.live.load(Acquire) {
-            // There is no audio in this channel, just a coalesced wake-up.
-            // A sleeping or congested TCP connection must never block WASAPI.
-            let _ = self.ready.try_send(());
-            return Ok(());
+            return;
         }
-        match self.udp.send(&bytes) {
-            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e.into()),
-            _ => Ok(()),
-        }
+        // A failed datagram is a network loss. Keep capturing WASAPI and
+        // filling the repair cache so the phone can recover over TLS, even
+        // when Winsock repeatedly reports a socket or routing error.
+        let _ = self.udp.send(&bytes);
     }
     pub fn send(&mut self, pcm: &[u8; PCM]) -> Result<()> {
         let n = self.seq;
         ensure!(n < repair::REPAIR);
         self.seq += 1;
-        self.transmit(n, pcm)?;
+        self.transmit(n, pcm);
         if !self.live.load(Acquire)
             && let Some(encoder) = &mut self.repair
             && let Some((id, parity)) = encoder.push(n, pcm, self.early_repair.load(Relaxed))
         {
-            self.transmit(id, &parity)?;
+            self.transmit(id, &parity);
         }
         let peak = pcm
             .as_chunks::<2>()
@@ -294,6 +294,21 @@ impl Server {
                 bytes.clear();
                 if let Some(cache) = &history {
                     if stat.live_from.is_none() {
+                        if can_push
+                            && let Some(from) = stat.wait_from
+                            && stat.retry.first() == Some(&from)
+                        {
+                            // WASAPI can go silent during a pause. Hold this
+                            // status reply until capture resumes or the next
+                            // keepalive is due. Recheck after a stale wake-up.
+                            let deadline = Instant::now() + Duration::from_millis(350);
+                            while self.app.running() && cache.lock().unwrap().next == from {
+                                let left = deadline.saturating_duration_since(Instant::now());
+                                if left.is_zero() || wake.recv_timeout(left).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         for &id in stat.retry.iter().take(MAX_RETRIES) {
                             let packet = cache.lock().unwrap().take(id, Instant::now());
                             if let Some(packet) = packet {
@@ -384,6 +399,43 @@ mod tests {
     }
 
     #[test]
+    fn dropped_initial_hello_retries_and_pairs_once() {
+        use crate::tests::{NETWORK, wait};
+        let _exclusive = NETWORK.lock().unwrap();
+        let dir = std::env::temp_dir().join(hex::encode(random().unwrap()));
+        let pc = App::new(dir.join("host"));
+        let phone = App::new(dir.join("phone"));
+        let host = Server::new(pc.clone(), "Office").unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).unwrap();
+        let peer = Peer {
+            ip: Ipv4Addr::LOCALHOST.to_string(),
+            fingerprint: hash(&host.cert),
+            ..Peer::default()
+        };
+        let receiver = phone.clone();
+        let worker = thread::spawn(move || client::run(receiver, peer, "S23 FE", Ok));
+        let server = thread::spawn(move || {
+            drop(listener.accept().unwrap());
+            let (socket, _) = listener.accept().unwrap();
+            let _ = host.connect(socket, Ipv4Addr::LOCALHOST, |mut out| {
+                while out.running() {
+                    out.send(&[48; PCM]).unwrap();
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+        });
+        wait(|| !pc.status().code.is_empty() && !phone.status().code.is_empty());
+        assert_eq!(phone.status().code, pc.status().code);
+        pc.answer.store(1, Release);
+        wait(|| phone.status().received >= 10);
+        assert!(phone.status().connected);
+        phone.stop();
+        worker.join().unwrap();
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn udp_blackout_keeps_same_session_and_resumes_pcm() {
         verify_cutover(drop_udp::<true>);
     }
@@ -391,6 +443,46 @@ mod tests {
     #[test]
     fn recurring_udp_bursts_resume_without_repairing() {
         verify_cutover(drop_udp::<false>);
+    }
+
+    #[test]
+    fn a_pause_with_udp_lost_on_resume_preserves_the_first_packets() {
+        let after = verify_cutover(|mut out| {
+            let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            while out.running() {
+                if out.seq == 24 {
+                    // A normal pause and resumption must stay on UDP.
+                    thread::sleep(Duration::from_millis(450));
+                }
+                if out.seq == 48 {
+                    // Longer than two parked probes. With no capture the
+                    // sender must remain on UDP until new packets exist.
+                    thread::sleep(Duration::from_millis(940));
+                    assert!(!out.live.load(Acquire));
+                    out.udp.connect(sink.local_addr().unwrap()).unwrap();
+                }
+                out.send(&[48; PCM]).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert_eq!(after.lost, 0);
+        assert!(after.diagnostics.unwrap().after_request > 0);
+    }
+
+    #[test]
+    fn udp_send_errors_do_not_restart_capture_or_stop_tls_recovery() {
+        verify_cutover(|mut out| {
+            while out.running() {
+                if out.seq == 48 {
+                    // A bound, unconnected socket fails send() consistently
+                    // on both Winsock and POSIX, unlike an unreachable host.
+                    out.udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    assert!(out.udp.send(&[0]).is_err());
+                }
+                out.send(&[48; PCM]).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
     }
 
     fn drop_udp<const PERMANENT: bool>(mut out: Sender) {
@@ -412,7 +504,7 @@ mod tests {
         }
     }
 
-    fn verify_cutover(capture: fn(Sender)) {
+    fn verify_cutover(capture: fn(Sender)) -> State {
         use crate::audio::{Renderer, Ring};
         use crate::tests::{NETWORK, wait};
         let _exclusive = NETWORK.lock().unwrap();
@@ -476,5 +568,6 @@ mod tests {
         pc.stop();
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
+        after
     }
 }

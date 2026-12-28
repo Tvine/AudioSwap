@@ -1,16 +1,29 @@
 //! Single producer, single consumer. The callback never allocates, locks or waits.
+#[cfg(test)]
+mod clock_tests;
+mod conceal;
+mod resample;
+
 use super::*;
 use adaptive::Adaptive;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 const FRAMES: u32 = 240;
-const SIZE: u32 = 16384;
+// Keep the full playback capacity and a protected history for the filter
+// and short bridges. The power-of-two storage also spans u32 cursor wraps.
+const CAPACITY: u32 = 16384;
+const SIZE: u32 = (CAPACITY + MAX_BRIDGE + resample::RADIUS).next_power_of_two();
 pub struct Ring {
+    kernel: resample::Kernel,
     samples: Box<[AtomicU32]>,
-    write: AtomicU32,
+    // Low 32 bits: frame cursor. High 32 bits: receiver timestamp in
+    // microseconds. Publish both together so a callback never combines two
+    // different arrival events.
+    write: AtomicU64,
     read: AtomicU32,
     pub target: AtomicU32,
     auto_ms: AtomicU32,
     playing: AtomicBool,
+    priming: AtomicBool,
     origin: Instant,
     rendered_us: AtomicU32,
     burst: AtomicU32,
@@ -25,12 +38,14 @@ pub struct Ring {
 impl Ring {
     pub fn new(app: Arc<App>) -> Arc<Self> {
         Arc::new(Self {
+            kernel: resample::Kernel::new(),
             samples: (0..SIZE).map(|_| AtomicU32::new(0)).collect(),
             write: 0.into(),
             read: 0.into(),
             target: 35.into(),
             auto_ms: 35.into(),
             playing: false.into(),
+            priming: false.into(),
             origin: Instant::now(),
             rendered_us: 0.into(),
             burst: FRAMES.into(),
@@ -43,6 +58,23 @@ impl Ring {
             app,
         })
     }
+    // Called only by the output owner with the previous stream closed.
+    // No consumer is reading the ring until the new device's first callback.
+    pub(crate) fn begin_output(&self) {
+        self.playing.store(false, Release);
+        self.peak.store(0, Relaxed);
+        self.thin.store(false, Relaxed);
+        self.disconnected.store(false, Release);
+        self.read.store(self.write.load(Acquire) as u32, Release);
+        self.priming.store(true, Release);
+    }
+
+    pub(crate) fn output_ready(&self, now: Instant) {
+        // A slow device open is not a stalled callback. Start its watchdog
+        // when open returns, including streams which never issue a callback.
+        self.rendered_us.store(self.micros(now), Release);
+    }
+
     fn sample(&self, pos: u32) -> [f32; 2] {
         let v = self.samples[(pos % SIZE) as usize].load(Relaxed);
         [v as i16 as f32, (v >> 16) as i16 as f32]
@@ -85,9 +117,7 @@ impl Ring {
     }
 
     pub fn queued(&self) -> u32 {
-        self.write
-            .load(Acquire)
-            .wrapping_sub(self.read.load(Acquire))
+        (self.write.load(Acquire) as u32).wrapping_sub(self.read.load(Acquire))
     }
 }
 
@@ -119,6 +149,7 @@ pub struct Queue {
     parity: Box<[Slot]>,
     gaps: [Option<Gap>; HISTORY],
     fade_in: bool,
+    clean_blocks: u8,
     requested: [Option<u64>; HISTORY],
     adaptive: Adaptive,
     last_underruns: u32,
@@ -139,6 +170,7 @@ impl Queue {
             parity: vec![None; HISTORY].into_boxed_slice(),
             gaps: [None; HISTORY],
             fade_in: false,
+            clean_blocks: 0,
             requested: [None; HISTORY],
             adaptive: Adaptive::new(Instant::now()),
             last_underruns: 0,
@@ -163,12 +195,12 @@ impl Queue {
         Some(repair::xor(parity, other))
     }
 
-    fn commit(&mut self, pcm: Option<&repair::Block>, repaired: bool) {
+    fn commit(&mut self, pcm: Option<&repair::Block>, repaired: bool, now: Instant) {
         let id = self.next;
         self.gaps[id as usize % HISTORY] = None;
         self.next += 1;
         let r = &self.ring;
-        let w = r.write.load(Relaxed);
+        let w = r.write.load(Relaxed) as u32;
         if pcm.is_none() {
             self.lost += 1;
             self.adaptive.interrupt();
@@ -181,12 +213,29 @@ impl Queue {
             self.received += 1;
         }
         // Local output failures do not count as lost datagrams.
-        if w.wrapping_sub(r.read.load(Acquire)) > SIZE - FRAMES {
+        // While a device is opening, keep a rolling history of the latest
+        // audio. No active renderer's samples can be overwritten.
+        if w.wrapping_sub(r.read.load(Acquire)) > CAPACITY - FRAMES && !r.priming.load(Acquire) {
             self.overflows += 1;
             self.fade_in = true;
             return;
         }
-        let period = if pcm.is_none() && !self.fade_in {
+        let prediction =
+            if pcm.is_none() && !self.fade_in && self.clean_blocks >= conceal::HISTORY_BLOCKS {
+                Self::lookup(&self.data, self.next).and_then(|next| conceal::periodic(r, w, next))
+            } else {
+                None
+            };
+        self.clean_blocks = if pcm.is_some() && !self.fade_in {
+            self.clean_blocks.saturating_add(1)
+        } else {
+            0
+        };
+        let pcm = pcm.or(prediction.as_ref());
+        let period = if pcm.is_none()
+            && !self.fade_in
+            && (1..=16).any(|i| r.sample(w.wrapping_sub(i)).iter().any(|v| v.abs() > 8.))
+        {
             match_period(r, w, 48, FRAMES)
         } else {
             0
@@ -207,14 +256,25 @@ impl Queue {
                 if period == 0 {
                     0
                 } else {
-                    let sample = r.sample(w.wrapping_sub(period).wrapping_add(i % period));
+                    let mut sample = r.sample(w.wrapping_sub(period).wrapping_add(i % period));
+                    // A weak match in nonperiodic material can start far
+                    // from the last known sample. Round off that splice.
+                    if i < 16 {
+                        let before = r.sample(w.wrapping_sub(1));
+                        let t = smooth((i + 1) as f32 / 16.);
+                        for c in 0..2 {
+                            sample[c] = before[c] + t * (sample[c] - before[c]);
+                        }
+                    }
                     scale_stereo(sample, 1. - smooth((i + 1) as f32 / FRAMES as f32))
                 }
             };
             r.samples[(w.wrapping_add(i) % SIZE) as usize].store(frame, Relaxed);
         }
         self.fade_in = pcm.is_none();
-        r.write.store(w.wrapping_add(FRAMES), Release);
+        let stamp = u64::from(r.micros(now)) << 32;
+        r.write
+            .store(stamp | u64::from(w.wrapping_add(FRAMES)), Release);
     }
 
     fn window(&self) -> u64 {
@@ -238,14 +298,14 @@ impl Queue {
     fn drain_until(&mut self, end: u64, expire: bool, now: Instant) {
         while self.next < end {
             if let Some(data) = Self::lookup(&self.data, self.next).copied() {
-                self.commit(Some(&data), false);
+                self.commit(Some(&data), false, now);
             } else if let Some(pcm) = self.recover(self.next) {
-                self.commit(Some(&pcm), true);
+                self.commit(Some(&pcm), true, now);
             } else if expire
                 || self.end - self.next > self.window()
                 || self.gap(self.next).is_some_and(|g| g.deadline <= now)
             {
-                self.commit(None, false);
+                self.commit(None, false, now);
             } else {
                 return;
             }
@@ -296,11 +356,9 @@ impl Queue {
     // Only call after the old output stream has been stopped and closed.
     pub fn reset_output(&mut self) {
         let r = &self.ring;
-        r.playing.store(false, Release);
-        r.rendered_us.store(r.micros(Instant::now()), Release);
-        r.read.store(r.write.load(Acquire), Release);
+        r.begin_output();
+        r.output_ready(Instant::now());
         r.auto_ms.store(35, Relaxed);
-        r.thin.store(false, Relaxed);
         self.last_underruns = r.underruns.load(Relaxed);
         self.next = self.end;
         self.gaps.fill(None);
@@ -328,7 +386,7 @@ impl Queue {
         if let Some(gap) = self.gap(self.next) {
             let low = r.playing.load(Acquire) && r.remaining(now, 0) <= Duration::from_millis(2);
             if low && now.saturating_duration_since(gap.seen) >= Duration::from_millis(1) {
-                self.commit(None, false);
+                self.commit(None, false, now);
             }
             // Expiry applies only to frames whose own deadline was reached.
             self.drain(false, now);
@@ -527,24 +585,17 @@ impl Bridge {
         ring.thin.store(true, Relaxed);
     }
 
-    fn sample(&mut self, ring: &Ring, pos: u32, fraction: f32) -> [f32; 2] {
+    fn sample(&mut self, ring: &Ring, pos: u32, fraction: f32, end: u32) -> [f32; 2] {
         let k = self.span - self.left;
         let before = pos.wrapping_sub(self.left);
-        let a = ring.sample(before);
-        let b = ring.sample(before.wrapping_add(1));
+        let mut sample = ring.interpolate(before, fraction, end);
         self.left -= 1;
-        let mut sample = [
-            a[0] + (b[0] - a[0]) * fraction,
-            a[1] + (b[1] - a[1]) * fraction,
-        ];
         if k < self.overlap {
             let at = pos.wrapping_add(k);
-            let x = ring.sample(at);
-            let y = ring.sample(at.wrapping_add(1));
+            let current = ring.interpolate(at, fraction, end);
             let t = smooth((k + 1) as f32 / self.overlap as f32);
             for j in 0..2 {
-                let v = x[j] + (y[j] - x[j]) * fraction;
-                sample[j] = v + (sample[j] - v) * t;
+                sample[j] = current[j] + (sample[j] - current[j]) * t;
             }
         }
         sample
@@ -571,6 +622,28 @@ impl Renderer {
         self.render_at(ring, out, Instant::now());
     }
 
+    fn speed(&mut self, auto: bool, ms: u32, queued: u32, count: u32, age_us: i32) -> f32 {
+        // A 10 ms WASAPI batch is an instantaneous jump in queue depth,
+        // not a clock change. Project the cursor forward by at most one
+        // capture period. A concurrent arrival can be newer than the callback.
+        let depth = queued as f32 + age_us.clamp(0, 10000) as f32 * 0.048 - self.fraction;
+        // Allow 5 ms for the mean phase of the batch and 1.5 ms of headroom.
+        let error = depth - (ms * 48 + 312) as f32;
+        // Filter by elapsed audio frames, independently of AAudio burst size.
+        // On unsteady links, follow the long-term clock more slowly so that
+        // a delayed delivery and its catch-up do not modulate the pitch.
+        let (window, rate, limit) = if auto {
+            let weight = (ms.saturating_sub(40) as f32 / 20.).min(1.);
+            // 1.2–2.5 seconds of smoothing, 5–10 seconds of correction.
+            (57600. + weight * 62400., 240000. + weight * 240000., 0.005)
+        } else {
+            (48000., 192000., 0.003)
+        };
+        let alpha = count as f32 / (count as f32 + window);
+        self.average += alpha * (error - self.average);
+        1. + (self.average / rate).clamp(-limit, limit)
+    }
+
     pub(crate) fn render_at(&mut self, ring: &Ring, out: &mut [i16], now: Instant) {
         let mode = ring.app.mode.load(Relaxed).min(AUTO);
         let count = (out.len() / 2) as u32;
@@ -588,8 +661,20 @@ impl Renderer {
         };
         let target = ms * 48;
         ring.target.store(ms, Relaxed);
+        // Pin the latest window before taking the write snapshot. During a
+        // long open even the oldest physical slot may already have wrapped.
+        let first = ring.priming.load(Acquire);
+        if first {
+            ring.priming.store(false, Release);
+        }
         let mut r = ring.read.load(Relaxed);
-        let w = ring.write.load(Acquire);
+        let published = ring.write.load(Acquire);
+        let w = published as u32;
+        let arrival = (published >> 32) as u32;
+        if first && w.wrapping_sub(r) > target {
+            r = w.wrapping_sub(target);
+            ring.read.store(r, Release);
+        }
         // Only resync a seriously stale queue. Blend both positions while
         // read is still pinned, so the producer cannot overwrite either one.
         let old = r;
@@ -639,13 +724,8 @@ impl Renderer {
             self.average = 0.;
             self.fraction = 0.;
         }
-        // Slow feedback compensates sound card clock drift independently of Wi-Fi jitter.
-        self.average += 0.015 * (w.wrapping_sub(r) as f32 - target as f32 - 120. - self.average);
-        let speed = if mode == AUTO {
-            1. + (self.average / 96000.).clamp(-0.005, 0.005)
-        } else {
-            1. + (self.average / 192000.).clamp(-0.003, 0.003)
-        };
+        let age = ring.micros(now).wrapping_sub(arrival) as i32;
+        let speed = self.speed(mode == AUTO, ms, w.wrapping_sub(r), count, age);
         let volume = if ring.app.audible.load(Acquire) {
             ring.app.volume.load(Relaxed).min(100) as f32 / 100.
         } else {
@@ -673,8 +753,6 @@ impl Renderer {
                 self.edge = 0.;
                 break;
             }
-            let a = ring.sample(r);
-            let b = ring.sample(r.wrapping_add(1));
             self.gain += (volume - self.gain) * 0.015;
             // If the producer refills a nearly empty ring between callbacks,
             // continue the envelope instead of jumping to full volume on
@@ -683,10 +761,10 @@ impl Renderer {
             self.edge = (self.edge + 1. / 96.).min(headroom).min(1.);
             let scale = self.gain * smooth(self.edge);
             let bridge = self.bridge.left > 0;
-            let extra = if bridge {
-                self.bridge.sample(ring, r, self.fraction)
+            let frame = if bridge {
+                self.bridge.sample(ring, r, self.fraction, w)
             } else {
-                [0.; 2]
+                ring.interpolate(r, self.fraction, w)
             };
             let mix = if i < blend as usize {
                 Some((
@@ -697,15 +775,11 @@ impl Renderer {
                 None
             };
             for j in 0..2 {
-                let mut value = if bridge {
-                    extra[j]
-                } else {
-                    a[j] + (b[j] - a[j]) * self.fraction
-                };
+                let mut value = frame[j];
                 if let Some((before, t)) = mix {
                     value = before[j] + (value - before[j]) * t;
                 }
-                dst[j] = (value * scale) as i16;
+                dst[j] = (value * scale).round() as i16;
                 peak = peak.max(dst[j].unsigned_abs());
             }
             if !bridge {
@@ -777,6 +851,56 @@ mod tests {
         assert_eq!(ring.sample(FRAMES * 2 - 1), [0., 0.]);
         assert!(ring.sample(FRAMES * 2)[0] < 500.);
         assert_eq!(ring.sample(FRAMES * 2 + 48), ring.sample(0));
+    }
+
+    #[test]
+    fn capture_phase_does_not_modulate_speed_or_depend_on_burst_size() {
+        for burst in [192, 240, 480, 576, 768, 960, 1152, 1440] {
+            let mut r = Renderer::default();
+            for i in 0..4000 {
+                // In a perfectly paced session a ten-millisecond batch can
+                // arrive at any phase of the output callback.
+                let age = i * 125 % 10000;
+                let queued = 35 * 48 + 312 - (age as u32 * 48 / 1000);
+                assert_eq!(r.speed(true, 35, queued, burst, age), 1.);
+            }
+            // Neither future-dated commits nor a long pause may create
+            // an unbounded speed excursion.
+            assert_eq!(r.speed(true, 35, 35 * 48 + 312, burst, -1000), 1.);
+            assert_eq!(r.speed(true, 35, 35 * 48 + 312 - 480, burst, i32::MAX), 1.);
+        }
+    }
+
+    #[test]
+    fn long_open_starts_at_recent_pcm_even_after_storage_and_cursor_wrap() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut queue = Queue::new(ring.clone());
+        let start = u32::MAX - 96;
+        ring.write.store(u64::from(start), Release);
+        ring.begin_output();
+        for n in 0..400 {
+            let now = ring.origin + Duration::from_millis(n * 5);
+            let block = if n < 390 { [1; PCM] } else { [48; PCM] };
+            queue.push_at(n, &block, now);
+            queue.tick(now);
+        }
+        let ready = ring.origin + 2 * SECOND;
+        ring.output_ready(ready);
+        assert!(!ring.stalled(ready));
+        let mut out = [0; 480];
+        let mut renderer = Renderer::default();
+        renderer.render_at(&ring, &mut out, ready);
+        assert!(out[479] > 8000);
+        let expected = (ring.target.load(Relaxed) * 48 - FRAMES) as f32;
+        let remaining = ring.queued() as f32 - renderer.fraction;
+        assert!((remaining - expected).abs() < 0.01);
+        assert_eq!((queue.received, queue.lost, queue.overflows), (400, 0, 0));
+        // Once the device is active its unread frames are protected again.
+        for n in 400..500 {
+            queue.push_at(n, &[1; PCM], ready);
+        }
+        assert!(queue.overflows > 0);
+        assert_eq!(queue.lost, 0);
     }
 
     #[test]
@@ -860,7 +984,7 @@ mod tests {
         assert!(bridge.span >= 96 && bridge.span <= MAX_BRIDGE);
         assert_eq!(bridge.span % 120, 0);
         for i in 0..bridge.span {
-            let sample = bridge.sample(&ring, 0, 0.);
+            let sample = bridge.sample(&ring, 0, 0., 240);
             let expected = ring.sample(i % 120);
             assert!((sample[0] - expected[0]).abs() < 1.);
             assert_eq!(sample[0], -sample[1]);

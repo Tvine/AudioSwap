@@ -1,3 +1,4 @@
+mod output;
 mod push;
 
 use super::*;
@@ -65,6 +66,27 @@ impl JoinIssue {
             ErrorKind::PermissionDenied => Self::Permission,
             ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::Timeout,
             _ => Self::Connect,
+        }
+    }
+
+    fn retryable(self, established: bool) -> bool {
+        match self {
+            Self::Connect
+            | Self::Refused
+            | Self::Unreachable
+            | Self::Timeout
+            | Self::ServerHello => true,
+            // A previously paired PC can move to a different address. The
+            // discovery retry must still match its original fingerprint.
+            Self::Subnet | Self::Identity | Self::Request => established,
+            Self::Address
+            | Self::Permission
+            | Self::Tls
+            | Self::Certificate
+            | Self::Confirm
+            | Self::Denied
+            | Self::Storage
+            | Self::AudioPort => false,
         }
     }
 
@@ -309,14 +331,13 @@ impl Health {
 
     // Before deciding whether to switch transports, use the working TLS
     // path to bridge a short UDP blackout. Probe again only after receiving
-    // new audio. A paused source costs a single additional status exchange.
+    // new audio. The heartbeat handles a parked probe during a pause.
     fn should_probe(&self, now: Instant, push: bool, from: u64) -> bool {
         let age = now.saturating_duration_since(self.progress);
         match self.probe {
             None => age >= if push { CHECK_EARLY } else { UDP_CHECK },
             Some((time, cursor)) => {
-                push && age < FAILOVER
-                    && from > cursor
+                push && from > cursor
                     && now.saturating_duration_since(time) >= Duration::from_millis(10)
             }
         }
@@ -325,8 +346,10 @@ impl Health {
     fn timeout(&self, now: Instant, push: bool, waiting: bool) -> Duration {
         if waiting
             || (push
-                && self.probe.is_some()
-                && now.saturating_duration_since(self.progress) < FAILOVER)
+                && self.probe.is_some_and(|(time, _)| {
+                    now.saturating_duration_since(self.progress) < FAILOVER
+                        || now.saturating_duration_since(time) < CHECK_EARLY
+                }))
         {
             Duration::from_millis(1)
         } else if push && self.probe.is_none() {
@@ -380,6 +403,7 @@ fn stats(app: &App, retry_enabled: bool, live_from: Option<u64>, retry: Vec<u64>
         diagnostics: stat.diagnostics.filter(|_| retry_enabled),
         retry,
         live_from,
+        wait_from: None,
     }
 }
 
@@ -389,12 +413,14 @@ fn stream<P: Output>(
     udp: UdpSocket,
     session: Session,
     features: Features,
-    open: &impl Fn(Arc<Ring>) -> Result<P>,
+    open: &(impl Fn(Arc<Ring>) -> Result<P> + Sync),
 ) -> Result<()> {
-    let ip = tls.sock.peer_addr()?.ip();
+    let Ok(ip) = tls.sock.peer_addr().map(|addr| addr.ip()) else {
+        return Ok(()); // the connection vanished after pairing
+    };
     let retry_enabled = features.retry;
     let ring = Ring::new(app.clone());
-    let mut player = Some(open(ring.clone())?);
+    ring.begin_output();
     let mut queue = Queue::new(ring.clone());
     let mut buf = [0; PACKET + 1];
     let rtt = std::sync::atomic::AtomicU32::new(8);
@@ -404,6 +430,9 @@ fn stream<P: Output>(
     // Capacity one prevents a slow receiver from accumulating stale batches.
     let (batches, audio_rx) = std::sync::mpsc::sync_channel(1);
     thread::scope(|scope| {
+        let (shutdown, stop) = std::sync::mpsc::channel();
+        let device = ring.clone();
+        let owner = scope.spawn(move || output::play(device, open, stop));
         let request = &switch;
         let produced = &sent;
         let ping = &rtt;
@@ -420,6 +449,7 @@ fn stream<P: Output>(
                 if live_from.is_none() && from != u64::MAX {
                     live_from = Some(from);
                 }
+                let mut wait_from = None;
                 let retry = match pending {
                     Request::Retry(batch) if live_from.is_none() => batch
                         .into_iter()
@@ -427,22 +457,27 @@ fn stream<P: Output>(
                         .inspect(|&id| feedback.mark_requested(id))
                         .collect(),
                     Request::Probe(seq) if live_from.is_none() && features.push => {
+                        wait_from = Some(seq);
                         (seq..seq.saturating_add(MAX_RETRIES as u64)).collect()
                     }
                     _ => Vec::new(),
                 };
-                send(&mut tls, &stats(app, retry_enabled, live_from, retry))?;
+                let mut stat = stats(app, retry_enabled, live_from, retry);
+                stat.wait_from = wait_from;
+                send(&mut tls, &stat)?;
                 if features.push
                     && let Some(from) = live_from
                 {
                     return push::receive_audio(&mut tls, app, from, start, batches);
                 }
+                let mut quiet = None;
                 match receive::<Reply>(&mut tls)? {
                     Reply::Pong if !features.live => (),
                     Reply::Live { next, count } if features.live => {
                         let count = usize::from(count);
                         ensure!(count <= MAX_LIVE && next >= count as u64);
                         produced.store(next, Release);
+                        quiet = wait_from.filter(|&from| from == next);
                         if let Some(from) = live_from {
                             ensure!(next - count as u64 >= from);
                             if count > 0 {
@@ -465,12 +500,20 @@ fn stream<P: Output>(
                     }
                     _ => bail!("Неверный ответ ПК"),
                 }
-                let ms = start.elapsed().as_micros().div_ceil(1000) as u32;
-                ping.store(ms, Relaxed);
-                app.set(|s| s.rtt = ms);
+                // A probe may include a deliberate wait for new PCM. It is
+                // not a network RTT measurement.
+                if wait_from.is_none() {
+                    let ms = start.elapsed().as_micros().div_ceil(1000) as u32;
+                    ping.store(ms, Relaxed);
+                    app.set(|s| s.rtt = ms);
+                }
                 // Keep one request in flight. Back off by the time already
                 // spent in I/O so a slow link cannot build a request backlog.
-                let timeout = if live_from.is_some() {
+                let timeout = if quiet.is_some() {
+                    // Older PCs ignore wait_from. Bound the polling rate
+                    // there and rearm a long response without an extra gap.
+                    Duration::from_millis(70).saturating_sub(start.elapsed())
+                } else if live_from.is_some() {
                     let cadence = if last_audio.elapsed() < SECOND { 8 } else { 20 };
                     Duration::from_millis(cadence).saturating_sub(start.elapsed())
                 } else {
@@ -479,32 +522,31 @@ fn stream<P: Output>(
                 match requests.recv_timeout(timeout) {
                     Ok(batch) => pending = batch,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending = Request::Wake,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        pending = quiet.map_or(Request::Wake, Request::Probe);
+                    }
                 }
             }
             Ok(())
         });
-        let result = (|| -> Result<()> {
+        {
             let mut last = Instant::now();
-            let mut opened = Instant::now();
-            let mut next_open = opened;
-            let mut reopen = 0;
             let mut timeout = if features.push {
                 CHECK_EARLY
             } else {
                 UDP_CHECK
             };
-            udp.set_read_timeout(Some(timeout))?;
+            let mut udp_failed = udp.set_read_timeout(Some(timeout)).is_err();
             let mut health = Health::new(last);
             let mut reliable = false;
-            while app.running() && !heartbeat.is_finished() {
+            while app.running() && !heartbeat.is_finished() && !owner.is_finished() {
                 if reliable {
                     match audio_rx.recv_timeout(Duration::from_millis(70)) {
                         Ok(batch) => batch.deliver(&session, &mut queue, &ring),
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
                     }
-                } else {
+                } else if !udp_failed {
                     match udp.recv_from(&mut buf) {
                         Ok((size, from)) if from.ip() == ip => {
                             if let Some((seq, pcm)) = session.open(&mut buf[..size]) {
@@ -522,10 +564,12 @@ fn stream<P: Output>(
                         Err(e)
                             if !matches!(
                                 e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::Interrupted
                             ) =>
                         {
-                            return Err(e.into());
+                            udp_failed = true;
                         }
                         _ => {}
                     }
@@ -537,8 +581,13 @@ fn stream<P: Output>(
                 }
                 let now = Instant::now();
                 queue.tick(now);
+                if udp_failed && !features.live {
+                    // Older PCs need a new socket and session.
+                    break;
+                }
                 if features.live && !reliable {
-                    if health.stalled(now, sent.load(Acquire))
+                    if udp_failed
+                        || health.stalled(now, sent.load(Acquire))
                         || (now.duration_since(last) >= Duration::from_millis(50)
                             && health.repeating(now, &queue))
                     {
@@ -565,32 +614,10 @@ fn stream<P: Output>(
                     let desired = health.timeout(now, features.push, queue.waiting());
                     if timeout != desired {
                         timeout = desired;
-                        udp.set_read_timeout(Some(timeout))?;
+                        udp_failed = udp.set_read_timeout(Some(timeout)).is_err();
                     }
                 }
                 if now.duration_since(last) >= Duration::from_millis(50) {
-                    if let Some(output) = player.as_mut()
-                        && !ring.disconnected.load(Acquire)
-                    {
-                        output.poll(now);
-                    }
-                    if ring.disconnected.swap(false, AcqRel) {
-                        drop(player.take());
-                        if opened.elapsed() >= 5 * SECOND {
-                            reopen = 0;
-                        }
-                        next_open = now;
-                    }
-                    if player.is_none() && now >= next_open {
-                        // A route may be temporarily unavailable while Android
-                        // switches devices. Keep draining UDP during the change.
-                        queue.reset_output();
-                        reopen += 1;
-                        ensure!(reopen <= 12, "Ошибка аудиовыхода");
-                        opened = now;
-                        player = open(ring.clone()).ok();
-                        next_open = now + Duration::from_millis(150);
-                    }
                     app.set(|s| {
                         s.diagnostics = Some(Diagnostics {
                             reliable,
@@ -606,14 +633,14 @@ fn stream<P: Output>(
                     last = Instant::now();
                 }
             }
-            Ok(())
-        })();
+        }
+        drop(shutdown);
         drop(audio_rx);
         drop(wake);
         // An output failure must interrupt the TLS reader even on a silent PC.
         app.close_control();
         let _ = heartbeat.join();
-        result
+        owner.join().unwrap()
     })
 }
 
@@ -621,17 +648,17 @@ pub fn run<P: Output>(
     app: Arc<App>,
     mut peer: Peer,
     phone: &str,
-    open: impl Fn(Arc<Ring>) -> Result<P>,
+    open: impl Fn(Arc<Ring>) -> Result<P> + Sync,
 ) {
-    let mut retry = false;
-    let mut attempts = 0;
+    let mut established = false;
+    let mut attempts = 0_u32;
     let mut outage = Instant::now();
     while app.running() {
         app.set(|s| {
             *s = State {
                 ip: peer.ip.clone(),
                 name: peer.name.clone(),
-                message: if retry {
+                message: if established {
                     "Восстанавливаем связь…"
                 } else {
                     "Подключение…"
@@ -642,7 +669,7 @@ pub fn run<P: Output>(
         });
         match join(&app, &mut peer, phone) {
             Ok((tls, udp, session, features)) => {
-                retry = true;
+                established = true;
                 attempts = 0;
                 if stream(&app, tls, udp, session, features, &open).is_err() {
                     app.set(|s| {
@@ -654,20 +681,27 @@ pub fn run<P: Output>(
                 outage = Instant::now();
             }
             Err(err) => {
+                // Drop our cloned TCP handle before retrying. Otherwise the
+                // PC can still be waiting for the old connection to close.
+                app.close_control();
                 let issue = err
                     .downcast_ref::<JoinIssue>()
                     .copied()
                     .unwrap_or(JoinIssue::Connect);
-                if !retry
+                // One short retry for an initial transport failure, never
+                // repeat a pairing dialog, denial or certificate failure.
+                if !app.running()
+                    || !issue.retryable(established)
+                    || (!established && attempts > 0)
                     || outage.elapsed() >= 120 * SECOND
                     || !app.status().code.is_empty()
-                    || issue == JoinIssue::Denied
                 {
                     app.set(|s| s.message = issue.to_string());
                     break;
                 }
                 attempts += 1;
-                if attempts % 2 == 0
+                if established
+                    && attempts.is_multiple_of(2)
                     && let Ok(list) = discover()
                     && let Some(found) =
                         list.into_iter().find(|p| p.fingerprint == peer.fingerprint)
@@ -680,13 +714,23 @@ pub fn run<P: Output>(
             s.connected = false;
             s.code.clear();
             s.peak = 0;
-            s.message = "Восстанавливаем связь…".into()
+            if established {
+                s.message = "Восстанавливаем связь…".into();
+            }
         });
-        for _ in 0..15 {
+        // Most transient drops clear quickly. Keep the 1.5 s backoff for
+        // a missing PC and remain responsive to the user's Stop action.
+        let delay_ms = match (established, attempts) {
+            (false, _) | (true, 0) => 200,
+            (true, 1) => 500,
+            (true, 2) => 1000,
+            _ => 1500,
+        };
+        for _ in 0..delay_ms / 50 {
             if !app.running() {
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(50));
         }
     }
     app.set(|s| {
@@ -712,6 +756,28 @@ mod tests {
             JoinIssue::Unreachable
         );
         assert_ne!(JoinIssue::Tls.message(), JoinIssue::Timeout.message());
+    }
+
+    #[test]
+    fn only_transport_errors_are_retried_before_pairing() {
+        for issue in [
+            JoinIssue::Timeout,
+            JoinIssue::ServerHello,
+            JoinIssue::Unreachable,
+        ] {
+            assert!(issue.retryable(false) && issue.retryable(true));
+        }
+        for issue in [
+            JoinIssue::Certificate,
+            JoinIssue::Denied,
+            JoinIssue::Storage,
+            JoinIssue::Permission,
+            JoinIssue::Confirm,
+        ] {
+            assert!(!issue.retryable(false) && !issue.retryable(true));
+        }
+        assert!(!JoinIssue::Identity.retryable(false));
+        assert!(JoinIssue::Identity.retryable(true));
     }
 
     #[test]

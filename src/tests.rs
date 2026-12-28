@@ -540,3 +540,58 @@ fn notification_focus_keeps_volume_and_respects_interruptions() {
     app.focus_change(-1);
     assert!(!app.audible.load(Acquire));
 }
+
+#[test]
+fn slow_device_opens_do_not_block_audio_or_require_a_new_session() {
+    use std::sync::mpsc;
+    let _exclusive = NETWORK.lock().unwrap();
+    let dir = std::env::temp_dir().join(hex::encode(random().unwrap()));
+    let pc = App::new(dir.join("host"));
+    let phone = App::new(dir.join("phone"));
+    let server = Server::new(pc.clone(), "Office").unwrap();
+    let host = thread::spawn(move || server.run(tone).unwrap());
+    wait(|| pc.status().listening);
+    let peer = Peer {
+        ip: Ipv4Addr::LOCALHOST.to_string(),
+        ..Peer::default()
+    };
+    let (opening, opened) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let receiver = phone.clone();
+    let worker = thread::spawn(move || {
+        client::run(receiver, peer, "S23 FE", |ring| {
+            opening.send(ring.clone()).unwrap();
+            gate.lock().unwrap().recv_timeout(8 * SECOND)?;
+            Ok(ring)
+        });
+    });
+    wait(|| !pc.status().code.is_empty());
+    pc.answer.store(1, Release);
+    let mut previous = None;
+    for _ in 0..2 {
+        let ring = opened.recv_timeout(4 * SECOND).unwrap();
+        if let Some(old) = previous.take() {
+            assert!(Arc::ptr_eq(&old, &ring));
+        }
+        let start = phone.status().received;
+        // Hold the device open longer than the entire playback capacity.
+        wait(|| phone.status().received >= start + 80);
+        let status = phone.status();
+        assert!(status.connected && status.code.is_empty());
+        assert_eq!(status.diagnostics.unwrap().overflows, 0);
+        release.send(()).unwrap();
+        let mut out = [0; 480];
+        Renderer::default().render(&ring, &mut out);
+        assert!(out[479] > 8000);
+        assert!(ring.queued() <= 65 * 48);
+        ring.disconnected.store(true, Release);
+        previous = Some(ring);
+    }
+    phone.stop();
+    drop(release);
+    worker.join().unwrap();
+    pc.stop();
+    host.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

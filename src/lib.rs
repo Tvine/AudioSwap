@@ -240,6 +240,9 @@ struct Stats {
     retry: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live_from: Option<u64>,
+    // Optional on the wire. Earlier PCs answer the probe immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_from: Option<u64>,
 }
 
 // Independent TLS 1.3 exporter bytes bind the displayed code and the UDP key

@@ -4,19 +4,38 @@ use std::{
     time::{Duration, Instant},
 };
 use wasapi::*;
+use windows_sys::{
+    Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
+    core::w,
+};
 
 pub fn run(mut sender: Sender) {
     if initialize_mta().is_err() {
         return;
     }
+    // Give only the WASAPI worker the standard Windows multimedia profile.
+    // MMCSS is optional: a disabled service leaves ordinary scheduling intact.
+    let mut index = 0;
+    let task = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) };
     while sender.running() {
         if record(&mut sender).is_err() {
             sender.app.set(|s| {
                 s.source = "Проверьте устройство вывода Windows".into();
                 s.peak = 0;
             });
-            thread::sleep(Duration::from_millis(750));
+            // The output may be temporarily absent during a device switch.
+            // Notice Stop promptly so a reconnect can take over the listener.
+            for _ in 0..15 {
+                if !sender.running() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
         }
+    }
+    if !task.is_null() {
+        // The registration must be reverted by the registering thread.
+        unsafe { AvRevertMmThreadCharacteristics(task) };
     }
     deinitialize();
 }

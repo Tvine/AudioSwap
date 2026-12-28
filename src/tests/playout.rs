@@ -124,7 +124,8 @@ fn playout_matrix() {
     );
     // Leave room for small rounding differences across floating point targets.
     // 0.3.1 measured 3567 underruns, over 667000 silent frames, max step 14495.
-    assert!(total_empty < 800);
-    assert!(total_silent < 400_000);
+    // 0.3.2 measured 556 underruns and 294775 silent frames.
+    assert!(total_empty < 360);
+    assert!(total_silent < 250_000);
     assert!(largest_step < 600);
 }
