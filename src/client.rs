@@ -144,6 +144,7 @@ struct Features {
     retry: bool,
     live: bool,
     push: bool,
+    dual: bool,
 }
 
 fn join(
@@ -226,6 +227,7 @@ fn join(
             retry_v1: true,
             live_v1: true,
             push_v1: true,
+            fec_4_2: true,
         },
     )
     .context(JoinIssue::Request)?;
@@ -239,7 +241,8 @@ fn join(
         reply = receive(&mut tls).context(JoinIssue::Confirm)?;
         tls.sock.set_read_timeout(Some(4 * SECOND))?;
     }
-    let push = matches!(reply, Reply::ReadyPush);
+    let dual = matches!(reply, Reply::ReadyFec);
+    let push = dual || matches!(reply, Reply::ReadyPush);
     let live = push || matches!(reply, Reply::ReadyLive);
     let retry_enabled = live || matches!(reply, Reply::ReadyRetry);
     if !retry_enabled && !matches!(reply, Reply::Ready) {
@@ -263,6 +266,7 @@ fn join(
             retry: retry_enabled,
             live,
             push,
+            dual,
         },
     ))
 }
@@ -421,7 +425,7 @@ fn stream<P: Output>(
     let retry_enabled = features.retry;
     let ring = Ring::new(app.clone());
     ring.begin_output();
-    let mut queue = Queue::new(ring.clone());
+    let mut queue = Queue::with_fec(ring.clone(), features.dual);
     let mut buf = [0; PACKET + 1];
     let rtt = std::sync::atomic::AtomicU32::new(8);
     let (wake, requests) = std::sync::mpsc::sync_channel::<Request>(2);
@@ -552,12 +556,9 @@ fn stream<P: Output>(
                             if let Some((seq, pcm)) = session.open(&mut buf[..size]) {
                                 // Only an authenticated UDP packet proves this
                                 // path is alive. TLS repairs must not reset it.
-                                let frontier = if seq & repair::REPAIR == 0 {
-                                    seq + 1
-                                } else {
-                                    (seq & !repair::REPAIR) + 3
-                                };
-                                health.observe(Instant::now(), frontier);
+                                if let Some(last) = repair::last_data(seq, features.dual) {
+                                    health.observe(Instant::now(), last + 1);
+                                }
                                 queue.push(seq, pcm)
                             }
                         }

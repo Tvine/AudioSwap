@@ -251,7 +251,7 @@ private fun Dashboard() {
                     link.diagnostics?.let { d ->
                         HorizontalDivider(Modifier.padding(top = 16.dp), color = Divider)
                         DiagnosticRow("Колебания сети", "${d.jitter} мс")
-                        DiagnosticRow("Восстановлено XOR", (link.recovered - d.afterRequest).toString())
+                        DiagnosticRow("Восстановлено FEC", (link.recovered - d.afterRequest).toString())
                         DiagnosticRow("После запроса", if (d.retry) d.afterRequest.toString() else "Выкл.")
                         DiagnosticRow("Осталось пропусков", link.lost.toString())
                         DiagnosticRow("Переполнения очереди", d.overflows.toString())

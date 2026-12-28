@@ -201,12 +201,12 @@ fn signal(seq: u64) -> [u8; PCM] {
 fn one_percent_single_packet_loss() {
     // Drop exactly 100 of 10,000 audio packets, rotating the position in each group.
     // Use real encrypted datagrams, deliver in WASAPI-sized batches and render between them.
-    for mode in 0..=AUTO {
+    for (mode, dual) in (0..=AUTO).flat_map(|m| [(m, false), (m, true)]) {
         let ring = Ring::new(App::new(PathBuf::new()));
         ring.app.mode.store(mode, Relaxed);
-        let mut queue = Queue::new(ring.clone());
+        let mut queue = Queue::with_fec(ring.clone(), dual);
         let mut renderer = Renderer::default();
-        let mut encoder = repair::Encoder::new();
+        let mut encoder = repair::Encoder::new(dual);
         let mut out = [0; 480];
         let key = Session::new([41 + mode; 36]);
         let mut silent = 0;
@@ -221,7 +221,7 @@ fn one_percent_single_packet_loss() {
                 let (id, pcm) = key.open(&mut datagram).unwrap();
                 queue.push_at(id, pcm, time);
             }
-            if let Some((id, data)) =
+            for (id, data) in
                 encoder.push(n, &frame, repair::early(mode, ring.target.load(Relaxed)))
             {
                 let mut wire = key.seal(id, &data);
@@ -239,7 +239,7 @@ fn one_percent_single_packet_loss() {
             }
         }
         println!(
-            "mode={mode} received={} recovered={} lost={} silent_callbacks={silent}",
+            "mode={mode} dual={dual} received={} recovered={} lost={} silent_callbacks={silent}",
             queue.received, queue.recovered, queue.lost
         );
         assert_eq!(
@@ -254,13 +254,13 @@ fn one_percent_single_packet_loss() {
 fn unrecoverable_gap_is_counted_and_duplicate_parity_ignored() {
     let ring = Ring::new(App::new(PathBuf::new()));
     let mut q = Queue::new(ring);
-    let mut enc = repair::Encoder::new();
+    let mut enc = repair::Encoder::new(false);
     for n in 0..32 {
         let block = signal(n);
         if !matches!(n, 0 | 2 | 5 | 12 | 13) {
             q.push(n, &block);
         }
-        if let Some((id, pcm)) = enc.push(n, &block, false)
+        if let Some((id, pcm)) = enc.push(n, &block, false).next()
             && id != (repair::REPAIR | 5)
         {
             q.push(id, &pcm);
@@ -276,7 +276,7 @@ fn unrecoverable_gap_is_counted_and_duplicate_parity_ignored() {
 fn legacy_protocol_omits_repair_capability() {
     let join: Join =
         serde_json::from_str(r#"{"phone":"Android","port":48532,"token":"test"}"#).unwrap();
-    assert!(!join.xor_pairs && !join.retry_v1 && !join.live_v1 && !join.push_v1);
+    assert!(!join.xor_pairs && !join.retry_v1 && !join.live_v1 && !join.push_v1 && !join.fec_4_2);
     let stats: Stats =
         serde_json::from_str(r#"{"mode":1,"received":10,"lost":2,"buffer":35,"rtt":4}"#).unwrap();
     assert_eq!(stats.recovered, 0);
@@ -366,14 +366,14 @@ fn simulated_udp_and_deadline_retries() {
         (1, 20, 11),
     ] {
         let mut baseline = 0;
-        for retry in [false, true] {
+        for (retry, dual) in [(false, false), (true, false), (true, true)] {
             let ring = Ring::new(App::new(PathBuf::new()));
             if !retry {
                 ring.app.mode.store(1, Relaxed);
             }
-            let mut queue = Queue::new(ring.clone());
+            let mut queue = Queue::with_fec(ring.clone(), dual);
             let mut render = Renderer::default();
-            let mut encoder = repair::Encoder::new();
+            let mut encoder = repair::Encoder::new(dual);
             let mut cache = history::History::new();
             let mut delivery = VecDeque::new();
             let key = Session::new([42; 36]);
@@ -403,12 +403,12 @@ fn simulated_udp_and_deadline_retries() {
                             let (seq, raw) = key.open(&mut data).unwrap();
                             queue.push_at(seq, raw, now);
                         }
-                        if let Some((seq, xor)) = encoder.push(
+                        for (seq, parity) in encoder.push(
                             id,
                             &frame,
                             repair::early(ring.app.mode.load(Relaxed), ring.target.load(Relaxed)),
                         ) {
-                            let mut wire = key.seal(seq, &xor);
+                            let mut wire = key.seal(seq, &parity);
                             if drop_packet(seq, 2) {
                                 continue;
                             }
@@ -429,7 +429,7 @@ fn simulated_udp_and_deadline_retries() {
                         requests += 1;
                         if let Some(wire) = cache.take(id, now) {
                             // A separate deterministic stream of losses on the retry path
-                            // keeps primary and XOR drops identical in both runs.
+                            // keeps primary and parity drops identical between runs.
                             if !drop_packet(id, 3) {
                                 delivery.push_back((ms + 5, wire));
                             }
@@ -441,7 +441,7 @@ fn simulated_udp_and_deadline_retries() {
                 }
             }
             println!(
-                "burst_ms={period} drop={rate}% retry={retry} original_drops={dropped} requests={requests} after_request={} xor={} remaining={} overflows={} underruns={}",
+                "burst_ms={period} drop={rate}% retry={retry} dual={dual} original_drops={dropped} requests={requests} after_request={} fec={} remaining={} overflows={} underruns={}",
                 queue.after_request,
                 queue.recovered - queue.after_request,
                 queue.lost,

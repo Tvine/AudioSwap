@@ -1,6 +1,7 @@
-//! Two interleaved XOR lanes per four audio packets: (0, 2) and (1, 3).
+//! Negotiated 4+2 parity, or two interleaved XOR pairs with older peers.
 //! The high bit of the authenticated sequence number separates repair nonces
 //! from audio nonces. Repair packets never occupy a position on the audio timeline.
+pub(crate) mod dual;
 use crate::PCM;
 
 pub const REPAIR: u64 = 1 << 63;
@@ -8,6 +9,21 @@ pub type Block = [u8; PCM];
 
 pub fn xor(a: &Block, b: &Block) -> Block {
     std::array::from_fn(|i| a[i] ^ b[i])
+}
+
+// Only complete groups can have dual parity. Both parity packets describe
+// the same frontier. Legacy pairs each describe a different last packet.
+pub fn last_data(id: u64, dual: bool) -> Option<u64> {
+    let n = id & !REPAIR;
+    if id & REPAIR == 0 {
+        Some(n)
+    } else if n & 2 != 0 {
+        None
+    } else if dual {
+        Some(n | 3)
+    } else {
+        Some(n + 2)
+    }
 }
 
 // A deferred repair costs another WASAPI batch. Send early for short
@@ -19,20 +35,51 @@ pub fn early(mode: u8, buffer_ms: u32) -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub struct Encoder {
+    dual: bool,
     first: [Block; 2],
     due: [Option<(u64, Block)>; 2],
 }
 
 #[cfg(not(target_os = "android"))]
 impl Encoder {
-    pub fn new() -> Self {
+    pub fn new(dual: bool) -> Self {
         Self {
+            dual,
             first: [[0; PCM]; 2],
             due: [None, None],
         }
     }
 
-    pub fn push(&mut self, n: u64, pcm: &Block, fast: bool) -> Option<(u64, Block)> {
+    pub fn push(
+        &mut self,
+        n: u64,
+        pcm: &Block,
+        fast: bool,
+    ) -> impl Iterator<Item = (u64, Block)> + use<> {
+        let packets = if self.dual {
+            let index = (n % 4) as usize;
+            if index == 0 {
+                self.first = [[0; PCM]; 2];
+            }
+            dual::accumulate(&mut self.first, index, pcm);
+            if index == 3 {
+                let base = REPAIR | (n - 3);
+                self.due = [Some((base, self.first[0])), Some((base + 1, self.first[1]))];
+            }
+            // Even when the mode changes mid-group, a deferred pair must
+            // leave before the next pair can overwrite it.
+            if index == 0 || (index == 3 && fast) {
+                std::mem::take(&mut self.due)
+            } else {
+                [None, None]
+            }
+        } else {
+            [self.pair(n, pcm, fast), None]
+        };
+        packets.into_iter().flatten()
+    }
+
+    fn pair(&mut self, n: u64, pcm: &Block, fast: bool) -> Option<(u64, Block)> {
         let lane = (n & 1) as usize;
         if n & 2 == 0 {
             self.first[lane] = *pcm;

@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod clock_tests;
 mod conceal;
+#[cfg(test)]
+mod fec_tests;
 mod resample;
 
 use super::*;
@@ -89,7 +91,9 @@ impl Ring {
 
     // The next callback consumes a whole burst at once. Even if the
     // ring holds only half a burst, it has until that next call to refill.
-    // Leave 2 ms of material for the renderer’s end-of-buffer fade.
+    // Keep the same 1.5 ms cushion as the clock controller. Reserving the
+    // full 2 ms fade here can discard a complete 5 ms retry opportunity
+    // when an entire callback plus that cushion is still queued.
     fn remaining(&self, now: Instant, ahead: u64) -> Duration {
         // The callback can publish a timestamp newer than this receive tick.
         // A signed wrapping delta avoids treating it as 71 minutes of silence.
@@ -99,7 +103,7 @@ impl Ring {
             .max(0) as u32;
         let burst = u64::from(self.burst.load(Relaxed).max(1));
         let frames = u64::from(self.queued()) + ahead * u64::from(FRAMES);
-        let full = frames.saturating_sub(96) / burst;
+        let full = frames.saturating_sub(72) / burst;
         let due = (full + 1) * burst * 1000 / 48;
         Duration::from_micros(due.saturating_sub(u64::from(age)))
     }
@@ -141,6 +145,7 @@ pub(crate) enum Request {
 }
 
 pub struct Queue {
+    dual: bool,
     ring: Arc<Ring>,
     next: u64,
     end: u64,
@@ -162,7 +167,12 @@ pub struct Queue {
 
 impl Queue {
     pub fn new(ring: Arc<Ring>) -> Self {
+        Self::with_fec(ring, false)
+    }
+
+    pub(crate) fn with_fec(ring: Arc<Ring>, dual: bool) -> Self {
         Self {
+            dual,
             ring,
             next: 0,
             end: 0,
@@ -190,6 +200,16 @@ impl Queue {
     }
 
     fn recover(&self, n: u64) -> Option<repair::Block> {
+        if self.dual {
+            let base = n & !3;
+            let p = Self::lookup(&self.parity, base);
+            let q = Self::lookup(&self.parity, base + 1);
+            if p.is_none() && q.is_none() {
+                return None;
+            }
+            let data = std::array::from_fn(|i| Self::lookup(&self.data, base + i as u64));
+            return repair::dual::recover((n % 4) as usize, data, p, q);
+        }
         let parity = Self::lookup(&self.parity, n & !2)?;
         let other = Self::lookup(&self.data, n ^ 2)?;
         Some(repair::xor(parity, other))
@@ -302,7 +322,7 @@ impl Queue {
             } else if let Some(pcm) = self.recover(self.next) {
                 self.commit(Some(&pcm), true, now);
             } else if expire
-                || self.end - self.next > self.window()
+                || self.end - self.next > self.window().max(if self.dual { 4 } else { 0 })
                 || self.gap(self.next).is_some_and(|g| g.deadline <= now)
             {
                 self.commit(None, false, now);
@@ -453,11 +473,22 @@ impl Queue {
     pub(crate) fn push_at(&mut self, id: u64, pcm: &[u8], now: Instant) {
         let parity = id & repair::REPAIR != 0;
         let n = id & !repair::REPAIR;
-        if pcm.len() != PCM || (parity && n & 2 != 0) {
+        let Some(last) = repair::last_data(id, self.dual) else {
+            return;
+        };
+        if pcm.len() != PCM {
             return;
         }
-        let last = if parity { n + 2 } else { n };
         if last < self.next {
+            // A late original can still unlock the rest of the same group.
+            // Never play it again or replace a newer entry after wraparound.
+            if self.dual && !parity && (n | 3) >= self.next {
+                let slot = &mut self.data[n as usize % HISTORY];
+                if slot.as_ref().is_none_or(|(id, _)| *id < n) {
+                    *slot = Some((n, pcm.try_into().unwrap()));
+                    self.drain(false, now);
+                }
+            }
             return;
         }
         if last - self.next >= HISTORY as u64 {
@@ -814,7 +845,7 @@ mod tests {
                 app.mode.store(mode, Relaxed);
                 let ring = Ring::new(app);
                 let mut queue = Queue::new(ring.clone());
-                let mut encoder = repair::Encoder::new();
+                let mut encoder = repair::Encoder::new(false);
                 let mut expected = Vec::new();
                 for n in 0..16 {
                     let pcm = std::array::from_fn(|i| (n * 71 + i as u64 * 29) as u8);
@@ -822,7 +853,7 @@ mod tests {
                     if n != drop_at && n != drop_at + 1 {
                         queue.push(n, &pcm);
                     }
-                    if let Some((seq, bytes)) = encoder.push(n, &pcm, mode == 0) {
+                    for (seq, bytes) in encoder.push(n, &pcm, mode == 0) {
                         queue.push(seq, &bytes);
                     }
                 }

@@ -212,6 +212,8 @@ struct Join {
     live_v1: bool,
     #[serde(default)]
     push_v1: bool,
+    #[serde(default)]
+    fec_4_2: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -221,6 +223,7 @@ enum Reply {
     ReadyRetry,
     ReadyLive,
     ReadyPush,
+    ReadyFec,
     Flow { next: u64, count: u8, ack: bool },
     Live { next: u64, count: u8 },
     Pong,

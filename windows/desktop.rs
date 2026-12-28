@@ -445,7 +445,7 @@ impl Canvas {
             rows.extend([
                 ("Колебания", format!("{} мс", d.jitter)),
                 (
-                    "XOR",
+                    "FEC",
                     s.recovered.saturating_sub(d.after_request).to_string(),
                 ),
                 (
@@ -760,7 +760,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.3.3"),
+            w!("AudioSwap 0.3.4"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

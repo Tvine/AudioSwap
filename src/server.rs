@@ -46,9 +46,10 @@ impl Sender {
         self.transmit(n, pcm);
         if !self.live.load(Acquire)
             && let Some(encoder) = &mut self.repair
-            && let Some((id, parity)) = encoder.push(n, pcm, self.early_repair.load(Relaxed))
         {
-            self.transmit(id, &parity);
+            for (id, parity) in encoder.push(n, pcm, self.early_repair.load(Relaxed)) {
+                self.transmit(id, &parity);
+            }
         }
         let peak = pcm
             .as_chunks::<2>()
@@ -256,7 +257,10 @@ impl Server {
         let can_push = can_switch && join.push_v1;
         let (ready, wake) = std::sync::mpsc::sync_channel(1);
         let live = Arc::new(AtomicBool::new(false));
-        let reply = if can_push {
+        let dual = can_push && join.fec_4_2;
+        let reply = if dual {
+            Reply::ReadyFec
+        } else if can_push {
             Reply::ReadyPush
         } else if can_switch {
             Reply::ReadyLive
@@ -276,7 +280,7 @@ impl Server {
             live: live.clone(),
             ready,
             early_repair: early_repair.clone(),
-            repair: join.xor_pairs.then(repair::Encoder::new),
+            repair: (dual || join.xor_pairs).then(|| repair::Encoder::new(dual)),
             app: self.app.clone(),
             alive: alive.clone(),
         };

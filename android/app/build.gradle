@@ -13,9 +13,15 @@ android {
         applicationId 'dev.tvine.audioswap'
         minSdk 29
         targetSdk 35
-        versionCode 8
-        versionName '0.3.3'
+        versionCode 9
+        versionName '0.3.4'
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
+    }
+    // Keep the universal APK small. Android extracts the packaged native
+    // libraries for the device ABI at installation time.
+    packaging {
+        dex.useLegacyPackaging = true
+        jniLibs.useLegacyPackaging = true
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
