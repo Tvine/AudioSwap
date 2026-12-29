@@ -386,26 +386,33 @@ struct LossBurst {
     phase: u64,
     rtt_ms: u32,
     packets: u64,
+    jitter: bool,
 }
 
-#[test]
-#[ignore = "120 loss sequences at different FEC phases, callback sizes and retry round trips"]
-fn burst_repair_matrix() {
-    let (mut missed, mut empty) = (0, 0);
-    for rtt_ms in [3, 8, 14] {
-        for length in [4, 8] {
-            for period in [4, 5, 10, 20, 30] {
-                for phase in 0..4 {
+fn burst_matrix(
+    rtts: &[u32],
+    lengths: &[u64],
+    periods: &[u64],
+    phases: u64,
+    jitter: bool,
+) -> (u64, u32) {
+    let (mut missed, mut empty, mut trials) = (0, 0, 0);
+    for &rtt_ms in rtts {
+        for &length in lengths {
+            for &period in periods {
+                for phase in 0..phases {
                     let burst = LossBurst {
                         length,
                         phase,
                         rtt_ms,
                         packets: 12_000,
+                        jitter,
                     };
                     let (remaining, underruns, _) =
                         simulate_udp(1, period, 0, true, true, Some(burst));
                     missed += remaining;
                     empty += underruns;
+                    trials += 1;
                     if length == 4 {
                         assert_eq!(underruns, 0);
                     }
@@ -413,9 +420,30 @@ fn burst_repair_matrix() {
             }
         }
     }
-    println!("120 trials, total missing packets {missed}, underruns {empty}");
-    // 0.3.6 measured 777 and 39. Allow for cross-platform rounding.
-    assert!(missed < 570 && empty <= 43);
+    println!("{trials} trials, total missing packets {missed}, underruns {empty}");
+    (missed, empty)
+}
+
+#[test]
+#[ignore = "120 loss sequences at different FEC phases, callback sizes and retry round trips"]
+fn burst_repair_matrix() {
+    let (missed, empty) = burst_matrix(&[3, 8, 14], &[4, 8], &[4, 5, 10, 20, 30], 4, false);
+    // 0.3.7 measured 503 and 39. Allow for cross-platform rounding.
+    assert!(missed < 260 && empty <= 35);
+}
+
+#[test]
+#[ignore = "336 clustered losses with variable TLS delays and shifted output callbacks"]
+fn jittered_repair_matrix() {
+    // Same loss rate as above, but 0.3.7 missed 2339 packets with 56 underruns.
+    let (missed, empty) = burst_matrix(
+        &[4, 9, 13, 18],
+        &[3, 5, 6, 8],
+        &[4, 6, 8, 12, 16, 24, 30],
+        3,
+        true,
+    );
+    assert!(missed < 1950 && empty <= 60);
 }
 
 #[test]
@@ -429,6 +457,7 @@ fn clustered_udp_drops_keep_time_for_retries() {
                 phase: 0,
                 rtt_ms: 5,
                 packets: 20_000,
+                jitter: false,
             };
             let (remaining, underruns, _) = simulate_udp(1, period, 0, true, true, Some(burst));
             let limit = match run {
@@ -453,6 +482,9 @@ fn simulate_udp(
     use std::collections::VecDeque;
     let count = run.map_or(100_000, |b| b.packets);
     let rtt = run.map_or(5, |b| b.rtt_ms);
+    // Avoid aligning every simulated reply and audio callback on the same
+    // millisecond. Ordinary loss tests retain their original fixed schedule.
+    let shift = run.filter(|b| b.jitter).map_or(0, |b| 5 * b.phase + 1);
     let ring = Ring::new(App::new(PathBuf::new()));
     if !retry {
         ring.app.mode.store(1, Relaxed);
@@ -521,12 +553,20 @@ fn simulate_udp(
                     // A separate deterministic stream of losses on the retry path
                     // keeps primary and parity drops identical between runs.
                     if !drop_packet(id, 3, id) {
-                        delivery.push_back((ms + u64::from(rtt), wire));
+                        let mut due = ms + u64::from(rtt);
+                        if shift != 0 {
+                            // Vary the RTT by -2..+5 ms, keeping replies ordered
+                            // like the TLS stream, including a coalesced wake-up.
+                            let extra = (ms * 11 / 8) % 8;
+                            let previous = delivery.back().map_or(0, |(t, _)| *t);
+                            due = (due + extra - 2).max(previous);
+                        }
+                        delivery.push_back((due, wire));
                     }
                 }
             }
         }
-        if ms % period == 0 {
+        if (ms + shift).is_multiple_of(period) {
             render.render_at(&ring, &mut out, now);
         }
     }

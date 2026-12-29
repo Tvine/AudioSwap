@@ -261,7 +261,7 @@ impl Queue {
         }
         let prediction =
             if pcm.is_none() && !self.fade_in && self.clean_blocks >= conceal::HISTORY_BLOCKS {
-                Self::lookup(&self.data, self.next).and_then(|next| conceal::periodic(r, w, next))
+                Self::lookup(&self.data, self.next).and_then(|next| conceal::fill(r, w, next))
             } else {
                 None
             };
@@ -330,6 +330,23 @@ impl Queue {
         self.gaps[seq as usize % HISTORY].filter(|g| g.seq == seq)
     }
 
+    // A clump of late packets can cross the reorder window in one receive
+    // event. Keep a repairable hole while a complete output callback still
+    // fits, or while prefilling. Its original time limit never moves. Cap the
+    // span below HISTORY so the decoder retains preceding group members.
+    fn outside_window(&self, now: Instant) -> bool {
+        let span = self.end - self.next;
+        if span <= self.window().max(if self.dual { 4 } else { 0 }) {
+            return false;
+        }
+        let r = &self.ring;
+        if !self.dual || r.app.mode.load(Relaxed) != AUTO || span > MAX_LIVE as u64 {
+            return true;
+        }
+        let callback = Duration::from_micros(u64::from(r.burst.load(Relaxed)) * 1000 / 48);
+        r.playing.load(Acquire) && r.remaining(now, 0) <= callback
+    }
+
     fn drain(&mut self, expire: bool, now: Instant) {
         self.drain_until(self.end, expire, now);
     }
@@ -341,7 +358,7 @@ impl Queue {
             } else if let Some(pcm) = self.recover(self.next) {
                 self.commit(Some(&pcm), true, now);
             } else if expire
-                || self.end - self.next > self.window().max(if self.dual { 4 } else { 0 })
+                || self.outside_window(now)
                 || self.gap(self.next).is_some_and(|g| g.deadline <= now)
             {
                 self.commit(None, false, now);
@@ -433,19 +450,21 @@ impl Queue {
     }
 
     pub(crate) fn retries(&mut self, now: Instant, rtt: u32) -> RetryBatch {
-        if self.ring.app.mode.load(Relaxed) == AUTO {
-            self.adaptive.allow_retry(now, rtt);
-        }
-        let mut batch = Vec::new();
         let r = &self.ring;
-        let cost = Duration::from_millis(u64::from(rtt.max(1)) + 2);
+        let auto = r.app.mode.load(Relaxed) == AUTO;
+        let fresh = auto && self.adaptive.allow_retry(now, rtt);
+        let burst = auto && self.dual && self.end - self.next >= 4;
+        let mut batch = Vec::new();
+        let trip = Duration::from_millis(u64::from(rtt.max(1)));
+        let cost = trip + Duration::from_millis(2);
         for n in self.next..self.end {
             let Some(gap) = self.gap(n) else {
                 continue;
             };
             if self.requested[n as usize % HISTORY] == Some(n)
                 || r.sent[n as usize % HISTORY].load(Acquire) == n
-                || now.saturating_duration_since(gap.seen) < Duration::from_millis(1)
+                || (!(burst && fresh)
+                    && now.saturating_duration_since(gap.seen) < Duration::from_millis(1))
                 || Self::lookup(&self.data, n).is_some()
                 || self.recover(n).is_some()
             {
@@ -455,11 +474,19 @@ impl Queue {
             if r.playing.load(Acquire) {
                 deadline = deadline.min(now + r.remaining(now, n - self.next));
             }
-            if now + cost < deadline {
-                batch.push((n, deadline - cost));
-                if batch.len() >= MAX_RETRIES {
-                    break;
-                }
+            let send_by = if now + cost < deadline {
+                deadline - cost
+            } else if burst && now + cost < gap.deadline && now + trip <= deadline {
+                // A zero-queue TLS dispatch might still make the callback.
+                // Give the worker at most 1 ms to start. Never postpone the
+                // renderer or the ordinary 2 ms low-water release in tick().
+                now + Duration::from_millis(1)
+            } else {
+                continue;
+            };
+            batch.push((n, send_by));
+            if batch.len() >= MAX_RETRIES {
+                break;
             }
         }
         batch

@@ -70,7 +70,11 @@ impl Adaptive {
                 // retry. Cover the measured delivery break plus one 10 ms
                 // capture batch. Ignore reordering without a timing gap.
                 if missing >= 3 && delta >= Duration::from_millis(20) {
-                    let pause_ms = delta.as_millis() as u32;
+                    // The last good packet may share a WASAPI batch with the
+                    // first lost one. Wall time alone then misses up to one
+                    // packet. Also cover the source timeline up to this arrival.
+                    let source_ms = ((missing + 1).min(13) as u32) * 5;
+                    let pause_ms = (delta.as_millis() as u32).max(source_ms);
                     self.recent_gap = Some((now, pause_ms));
                     let margin = (pause_ms.div_ceil(5) * 5 + 10).min(65);
                     if self.target <= margin {
@@ -101,19 +105,23 @@ impl Adaptive {
     // A missing run may be fixed by parity alone. Only budget an extra
     // round trip when a retry is considered for a fresh gap. The next
     // packet cannot change the deadline of an already outstanding request.
-    pub fn allow_retry(&mut self, now: Instant, rtt_ms: u32) {
+    // Return true for a newly observed burst beyond FEC capacity. The
+    // receiver can request it immediately, even before the next socket tick.
+    pub fn allow_retry(&mut self, now: Instant, rtt_ms: u32) -> bool {
         let Some((seen, pause_ms)) = self.recent_gap.take() else {
-            return;
+            return false;
         };
-        if now.saturating_duration_since(seen) >= Duration::from_millis(20) {
-            return;
+        let age = now.saturating_duration_since(seen);
+        if age >= Duration::from_millis(20) {
+            return false;
         }
-        // Same 1 ms reorder wait and 2 ms scheduling margin as Queue::retries.
+        // Budget normal reordering and dispatch even if we can send early.
         let margin = ((pause_ms + rtt_ms.min(65) + 3).div_ceil(5) * 5).min(65);
         if self.target < margin {
             self.target = margin;
             self.stable = now;
         }
+        age < Duration::from_millis(1)
     }
 
     pub fn interrupt(&mut self) {
@@ -324,6 +332,7 @@ fn retry_reserve_tracks_missing_batches_but_ignores_reordering_and_pauses() {
         (2, 20, 35),
         (4, 10, 35),
         (4, 30, 40),
+        (8, 40, 55), // second packet of a batch was the first one lost
         (8, 50, 60),
         (16, 90, 65),
         (32, 170, 35),

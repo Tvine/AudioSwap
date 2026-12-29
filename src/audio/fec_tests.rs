@@ -204,3 +204,93 @@ fn clock_margin_leaves_one_complete_callback_before_releasing_a_gap() {
     q.push_at(0, &[44; PCM], t + ms(6));
     assert_eq!((q.after_request, q.received, q.lost), (1, 1, 0));
 }
+
+#[test]
+fn burst_across_a_capture_batch_is_requested_on_the_first_tick() {
+    let ring = Ring::new(App::new(PathBuf::new()));
+    let mut q = Queue::with_fec(ring.clone(), true);
+    let time = ring.origin;
+    let ms = Duration::from_millis;
+    for id in 0..3 {
+        q.push_at(id, &[id as u8; PCM], time);
+    }
+    // One of a pair arrived before the break. The next 8 were lost.
+    // The following clump crosses the original seven-packet window.
+    let arrival = time + ms(40);
+    q.push_at(11, &[11; PCM], arrival);
+    let deadline = q.gap(3).unwrap().deadline;
+    q.tick(arrival);
+    let requested = q.retries(arrival, 8);
+    assert_eq!(
+        requested.iter().map(|p| p.0).collect::<Vec<_>>(),
+        (3..11).collect::<Vec<_>>()
+    );
+    assert_eq!(q.adaptive.target, 60);
+    for &(id, _) in &requested {
+        ring.mark_requested(id);
+    }
+    for id in 12..16 {
+        q.push_at(id, &[id as u8; PCM], arrival + ms(2));
+    }
+    assert!(q.retries(arrival + ms(2), 8).is_empty());
+    assert_eq!(q.gap(3).unwrap().deadline, deadline);
+    for id in (3..11).rev() {
+        q.push_at(id, &[id as u8; PCM], arrival + ms(8));
+    }
+    assert_eq!((q.received, q.after_request, q.lost), (8, 8, 0));
+    for n in 0..16 {
+        assert_eq!(ring.sample(n * FRAMES), [(n * 257) as f32; 2]);
+    }
+}
+
+#[test]
+fn urgent_retry_never_blocks_playback_or_overrides_a_gap_deadline() {
+    let ms = Duration::from_millis;
+    for late in [false, true] {
+        let r = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_fec(r.clone(), true);
+        let t = r.origin;
+        q.push_at(0, &[1; PCM], t);
+        q.push_at(1, &[2; PCM], t);
+        r.playing.store(true, Release);
+        r.burst.store(2 * FRAMES, Relaxed);
+        r.rendered_us.store(30_000, Release);
+        let arrival = t + ms(30);
+        q.push_at(6, &[7; PCM], arrival);
+        q.tick(arrival);
+        assert_eq!(r.remaining(arrival, 0), ms(10));
+        let retry = q.retries(arrival, 8);
+        assert_eq!(retry[0], (2, arrival + ms(1)));
+        for &(id, _) in &retry {
+            r.mark_requested(id);
+        }
+        let due = arrival + ms(8);
+        if late {
+            q.tick(due);
+            assert_eq!(q.lost, 1);
+        }
+        for id in 2..6 {
+            q.push_at(id, &[id as u8; PCM], due);
+        }
+        q.tick(due);
+        assert_eq!((q.cursor(), q.lost), (7, u64::from(late)));
+    }
+}
+
+#[test]
+fn reordered_clump_without_time_gap_keeps_normal_grace_and_bounded_history() {
+    let r = Ring::new(App::new(PathBuf::new()));
+    let mut q = Queue::with_fec(r.clone(), true);
+    let t = r.origin;
+    q.push_at(0, &[1; PCM], t);
+    q.push_at(9, &[1; PCM], t);
+    assert!(q.retries(t, 3).is_empty());
+    for id in 10..=MAX_LIVE as u64 {
+        q.push_at(id, &[1; PCM], t);
+    }
+    assert_eq!(q.cursor(), 1);
+    q.push_at(MAX_LIVE as u64 + 1, &[1; PCM], t);
+    assert_eq!((q.cursor(), q.lost), (2, 1));
+    q.tick(t + SECOND);
+    assert_eq!((q.cursor(), q.lost), (MAX_LIVE as u64 + 2, 8));
+}

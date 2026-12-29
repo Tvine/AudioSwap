@@ -1,6 +1,8 @@
 //! Conservative interpolation for a single unrecoverable 5 ms packet.
 //! Only the network producer runs this search, after exact repairs expire.
 //! Never postpone a deadline to wait for the following packet.
+mod predict;
+
 use super::{FRAMES, PCM, Ring, repair, scale_stereo};
 
 // Two periods of up to 20 ms must be available as contiguous genuine PCM.
@@ -55,7 +57,11 @@ fn consistent(ring: &Ring, w: u32, next: &repair::Block, lag: u32) -> bool {
     }) && total[1] <= 2. * total[0].max(total[2])
 }
 
-pub(super) fn periodic(ring: &Ring, w: u32, next: &repair::Block) -> Option<repair::Block> {
+pub(super) fn fill(ring: &Ring, w: u32, next: &repair::Block) -> Option<repair::Block> {
+    periodic(ring, w, next).or_else(|| predict::predict(ring, w, next))
+}
+
+fn periodic(ring: &Ring, w: u32, next: &repair::Block) -> Option<repair::Block> {
     // Match both sides of the gap using one lag for both channels.
     let score = |lag: u32, limit: f32| {
         let start = w.wrapping_sub(lag);
