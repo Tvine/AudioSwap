@@ -380,13 +380,57 @@ fn simulated_udp_and_deadline_retries() {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LossBurst {
+    length: u64,
+    phase: u64,
+    rtt_ms: u32,
+    packets: u64,
+}
+
+#[test]
+#[ignore = "120 loss sequences at different FEC phases, callback sizes and retry round trips"]
+fn burst_repair_matrix() {
+    let (mut missed, mut empty) = (0, 0);
+    for rtt_ms in [3, 8, 14] {
+        for length in [4, 8] {
+            for period in [4, 5, 10, 20, 30] {
+                for phase in 0..4 {
+                    let burst = LossBurst {
+                        length,
+                        phase,
+                        rtt_ms,
+                        packets: 12_000,
+                    };
+                    let (remaining, underruns, _) =
+                        simulate_udp(1, period, 0, true, true, Some(burst));
+                    missed += remaining;
+                    empty += underruns;
+                    if length == 4 {
+                        assert_eq!(underruns, 0);
+                    }
+                }
+            }
+        }
+    }
+    println!("120 trials, total missing packets {missed}, underruns {empty}");
+    // 0.3.6 measured 777 and 39. Allow for cross-platform rounding.
+    assert!(missed < 570 && empty <= 43);
+}
+
 #[test]
 fn clustered_udp_drops_keep_time_for_retries() {
     // At 1% in runs of eight, 0.3.5 missed 12, 4 and 2 out of 200 lost
     // originals. Reducing the reserve too soon raised that to 22, 11 and 2.
     for run in [1, 2, 4, 8] {
         for period in [5, 10, 20] {
-            let (remaining, underruns, _) = simulate_udp(1, period, 0, true, true, Some(run));
+            let burst = LossBurst {
+                length: run,
+                phase: 0,
+                rtt_ms: 5,
+                packets: 20_000,
+            };
+            let (remaining, underruns, _) = simulate_udp(1, period, 0, true, true, Some(burst));
             let limit = match run {
                 1 | 2 => 0,
                 4 => 2,
@@ -404,10 +448,11 @@ fn simulate_udp(
     seed: u64,
     retry: bool,
     dual: bool,
-    run: Option<u64>,
+    run: Option<LossBurst>,
 ) -> (u64, u32, u64) {
     use std::collections::VecDeque;
-    let count = if run.is_some() { 20_000 } else { 100_000 };
+    let count = run.map_or(100_000, |b| b.packets);
+    let rtt = run.map_or(5, |b| b.rtt_ms);
     let ring = Ring::new(App::new(PathBuf::new()));
     if !retry {
         ring.app.mode.store(1, Relaxed);
@@ -419,10 +464,11 @@ fn simulate_udp(
     let mut delivery = VecDeque::new();
     let key = Session::new([42; 36]);
     let drop_packet = |id: u64, stream: u64, sent_at: u64| {
-        if let Some(length) = run {
+        if let Some(LossBurst { length, phase, .. }) = run {
             // Erase all UDP packets during each outage, including
-            // parity sent at the same time. Retries take 5 ms.
-            return stream != 3 && (sent_at % (length * 100)).wrapping_sub(50 * length) < length;
+            // parity sent at the same time. Retries travel separately.
+            return stream != 3
+                && (sent_at % (length * 100)).wrapping_sub(50 * length + phase) < length;
         }
         // Independent repeatable loss for each packet kind.
         let mut x = seed.wrapping_mul(123456789) ^ id ^ stream.wrapping_mul(0x9e3779b97f4a7c15);
@@ -468,14 +514,14 @@ fn simulate_udp(
         }
         queue.tick(now);
         if retry && queue.waiting() {
-            for (id, _) in queue.retries(now, 5) {
+            for (id, _) in queue.retries(now, rtt) {
                 ring.mark_requested(id);
                 requests += 1;
                 if let Some(wire) = cache.take(id, now) {
                     // A separate deterministic stream of losses on the retry path
                     // keeps primary and parity drops identical between runs.
                     if !drop_packet(id, 3, id) {
-                        delivery.push_back((ms + 5, wire));
+                        delivery.push_back((ms + u64::from(rtt), wire));
                     }
                 }
             }
@@ -495,7 +541,7 @@ fn simulate_udp(
     assert_eq!(queue.received + queue.lost + queue.recovered, count);
     assert_eq!(queue.overflows, 0);
     if run.is_some() {
-        assert_eq!(dropped, 200);
+        assert_eq!(dropped, count / 100);
     }
     (
         queue.lost,

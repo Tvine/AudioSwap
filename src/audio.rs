@@ -14,6 +14,8 @@ use adaptive::Adaptive;
 use bridge::{Bridge, MAX_BRIDGE};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 const FRAMES: u32 = 240;
+// "Auto" can consume at most one extra input frame per 200 output frames.
+const DRIFT_DIVISOR: u32 = 200;
 // Keep the full playback capacity and a protected history for the filter
 // and short bridges. The power-of-two storage also spans u32 cursor wraps.
 const CAPACITY: u32 = 16384;
@@ -33,6 +35,9 @@ pub struct Ring {
     origin: Instant,
     rendered_us: AtomicU32,
     burst: AtomicU32,
+    // Output already scheduled across the callback boundary. The source
+    // cursor stays pinned until these extra frames have been played.
+    bridge_left: AtomicU32,
     underruns: AtomicU32,
     thin: AtomicBool,
     pub xruns: AtomicU32,
@@ -55,6 +60,7 @@ impl Ring {
             origin: Instant::now(),
             rendered_us: 0.into(),
             burst: FRAMES.into(),
+            bridge_left: 0.into(),
             underruns: 0.into(),
             thin: false.into(),
             xruns: 0.into(),
@@ -70,6 +76,7 @@ impl Ring {
         self.playing.store(false, Release);
         self.peak.store(0, Relaxed);
         self.thin.store(false, Relaxed);
+        self.bridge_left.store(0, Relaxed);
         self.disconnected.store(false, Release);
         self.read.store(self.write.load(Acquire) as u32, Release);
         self.priming.store(true, Release);
@@ -95,9 +102,8 @@ impl Ring {
 
     // The next callback consumes a whole burst at once. Even if the
     // ring holds only half a burst, it has until that next call to refill.
-    // Keep the same 1.5 ms cushion as the clock controller. Reserving the
-    // full 2 ms fade here can discard a complete 5 ms retry opportunity
-    // when an entire callback plus that cushion is still queued.
+    // The deadline here is when the next missing packet would actually
+    // be consumed. The long-term clock controller has a separate margin.
     fn remaining(&self, now: Instant, ahead: u64) -> Duration {
         // The callback can publish a timestamp newer than this receive tick.
         // A signed wrapping delta avoids treating it as 71 minutes of silence.
@@ -107,7 +113,16 @@ impl Ring {
             .max(0) as u32;
         let burst = u64::from(self.burst.load(Relaxed).max(1));
         let frames = u64::from(self.queued()) + ahead * u64::from(FRAMES);
-        let full = frames.saturating_sub(72) / burst;
+        let usable = if self.app.mode.load(Relaxed) == AUTO {
+            // Reserve two source frames for the fractional cursor and
+            // interpolation plus the largest possible positive clock drift.
+            // Count only an already started bridge, never a speculative one.
+            let guard = 2 + frames.div_ceil(u64::from(DRIFT_DIVISOR));
+            frames.saturating_sub(guard) + u64::from(self.bridge_left.load(Relaxed))
+        } else {
+            frames.saturating_sub(72)
+        };
+        let full = usable / burst;
         let due = (full + 1) * burst * 1000 / 48;
         Duration::from_micros(due.saturating_sub(u64::from(age)))
     }
@@ -417,7 +432,10 @@ impl Queue {
         }
     }
 
-    pub(crate) fn retries(&self, now: Instant, rtt: u32) -> RetryBatch {
+    pub(crate) fn retries(&mut self, now: Instant, rtt: u32) -> RetryBatch {
+        if self.ring.app.mode.load(Relaxed) == AUTO {
+            self.adaptive.allow_retry(now, rtt);
+        }
         let mut batch = Vec::new();
         let r = &self.ring;
         let cost = Duration::from_millis(u64::from(rtt.max(1)) + 2);
@@ -604,7 +622,11 @@ impl Renderer {
         let (window, rate, limit) = if auto {
             let weight = (ms.saturating_sub(40) as f32 / 20.).min(1.);
             // 1.2–2.5 seconds of smoothing, 5–10 seconds of correction.
-            (57600. + weight * 62400., 240000. + weight * 240000., 0.005)
+            (
+                57600. + weight * 62400.,
+                240000. + weight * 240000.,
+                1. / DRIFT_DIVISOR as f32,
+            )
         } else {
             (48000., 192000., 0.003)
         };
@@ -701,14 +723,30 @@ impl Renderer {
             0.
         };
         self.bridge.advance(count);
+        let mut check_tail = false;
         if mode == AUTO && self.playing && self.stable >= 4800 && blend == 0 {
-            self.bridge.prepare(ring, r, w.wrapping_sub(r), count);
+            let available = w.wrapping_sub(r);
+            if self.bridge.left == 0 {
+                self.bridge.prepare(ring, r, available, count);
+            } else {
+                // A bridge from the last callback may cover only the first
+                // part of this one. Delay the single search until its end.
+                check_tail = self.bridge.left + available < count + bridge::FADE;
+            }
         }
         let mut peak = 0;
         out.fill(0);
         for (i, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             if !self.playing {
                 break;
+            }
+            // A bridge holds the read cursor still. Wait for fresh PCM to
+            // advance it before considering a different splice. The original
+            // per-stall and aggregate budgets still apply, even across wrap.
+            if check_tail && r != old {
+                check_tail = false;
+                self.bridge
+                    .prepare(ring, r, w.wrapping_sub(r), count - i as u32);
             }
             if w.wrapping_sub(r) < 2 {
                 self.empty_frames = Some(0);
@@ -726,8 +764,8 @@ impl Renderer {
             // If the producer refills a nearly empty ring between callbacks,
             // continue the envelope instead of jumping to full volume on
             // the next sample. The release and attack each span up to 2 ms.
-            let headroom = (w.wrapping_sub(r) + self.bridge.left - 1) as f32 / 96.;
-            self.edge = (self.edge + 1. / 96.).min(headroom).min(1.);
+            let headroom = (w.wrapping_sub(r) + self.bridge.left - 1) as f32 / bridge::FADE as f32;
+            self.edge = (self.edge + 1. / bridge::FADE as f32).min(headroom).min(1.);
             let scale = self.gain * smooth(self.edge);
             let bridge = self.bridge.left > 0;
             let frame = if bridge {
@@ -765,6 +803,7 @@ impl Renderer {
             }
         }
         ring.read.store(r, Release);
+        ring.bridge_left.store(self.bridge.left, Relaxed);
         ring.rendered_us.store(ring.micros(now), Release);
         ring.playing.store(self.playing, Release);
         ring.peak.store(peak.into(), Relaxed);
@@ -935,6 +974,53 @@ mod tests {
             assert!(out[478] > 14000);
             assert_eq!(queue.diagnostics(true).underruns, 0);
         }
+    }
+
+    #[test]
+    fn small_callbacks_can_cover_a_partial_bridge_then_stop_at_the_stall_limit() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        // Start just before the u32 cursor wraps, with less than 4 ms of
+        // real PCM left. The first 5 ms bridge spans two 4 ms callbacks.
+        for value in ring.samples.iter() {
+            value.store(scale_stereo([10000., -10000.], 1.), Relaxed);
+        }
+        let start = u32::MAX;
+        ring.read.store(start, Release);
+        ring.write.store(130, Release);
+        let mut renderer = Renderer {
+            playing: true,
+            stable: 24000,
+            last_mode: AUTO,
+            gain: 1.,
+            edge: 1.,
+            ..Renderer::default()
+        };
+        let mut out = [0; 384];
+        let t = ring.origin;
+        let ms = Duration::from_millis;
+        renderer.render_at(&ring, &mut out, t);
+        assert_eq!(ring.bridge_left.load(Relaxed), 48);
+        assert_eq!(ring.read.load(Relaxed), start);
+        renderer.render_at(&ring, &mut out, t + ms(4));
+        assert!(
+            out.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|lr| lr[0] > 9000 && lr[0] == -lr[1])
+        );
+        assert!(ring.bridge_left.load(Relaxed) > 0);
+        assert!(ring.read.load(Relaxed) < 3);
+        assert_eq!(ring.queued() + ring.read.load(Relaxed), 130);
+        // No more packets: neither a loop of old sound nor unbounded
+        // expansion is allowed.
+        let mut audible = 384;
+        for i in 2..9 {
+            renderer.render_at(&ring, &mut out, t + ms(i * 4));
+            audible += out.iter().step_by(2).filter(|&&s| s != 0).count();
+        }
+        assert!(audible <= (131 + MAX_BRIDGE + 1) as usize);
+        assert_eq!(ring.bridge_left.load(Relaxed), 0);
+        assert!(out.iter().all(|&s| s == 0));
     }
 
     #[test]

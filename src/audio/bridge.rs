@@ -4,11 +4,12 @@ mod mixed;
 use super::{FRAMES, Ring, match_period, smooth};
 use std::sync::atomic::Ordering::Relaxed;
 
+pub(super) const FADE: u32 = 96; // 2 ms at 48 kHz
 const SHORT: u32 = 2 * FRAMES;
 pub(super) const MAX_BRIDGE: u32 = 4 * FRAMES;
 // Allow two closely spaced stalls to share 30 ms of expansion. Recover
 // one frame per 200 rendered frames (0.5%), independently of burst size.
-const REPAY: u32 = 200;
+const REPAY: u32 = super::DRIFT_DIVISOR;
 const BUDGET: u32 = 6 * FRAMES;
 
 #[derive(Default)]
@@ -60,7 +61,7 @@ impl Bridge {
     }
 
     pub(super) fn prepare(&mut self, ring: &Ring, pos: u32, available: u32, count: u32) {
-        let needed = (count + 96).saturating_sub(available);
+        let needed = (count + FADE).saturating_sub(available);
         if self.left > 0 || needed == 0 || available < 2 {
             return;
         }
@@ -79,18 +80,33 @@ impl Bridge {
             return;
         }
 
-        let overlap = 96.min(available - 1);
+        let overlap = FADE.min(available - 1);
         let seam = pos.wrapping_add(overlap);
-        let limit = if needed <= SHORT { max.min(SHORT) } else { max };
-        let lower = needed.clamp(FRAMES, limit);
+        // With small callbacks a second short splice can leave too little
+        // budget for one more matching period. If the same tail is still
+        // stalled, prefer using what remains (within one fade). As before,
+        // fall back to a shorter cycle if the long one does not match.
+        let follow = previous > 0 && count <= FRAMES;
+        let limit = if !follow && needed <= SHORT {
+            max.min(SHORT)
+        } else {
+            max
+        };
+        let preferred = if follow {
+            needed.max(max.saturating_sub(FADE))
+        } else {
+            needed
+        };
+        let lower = preferred.clamp(FRAMES, limit);
         let mut diffuse = [false; 2];
         let mut period = match_period(ring, seam, lower, limit);
-        if (self.debt > 0 || period > SHORT || needed > SHORT + 96) && !repeats(ring, seam, period)
+        if (self.debt > 0 || period > SHORT || needed > SHORT + FADE)
+            && !repeats(ring, seam, period)
         {
             // Keep the original short crossfade for a first, non-periodic
             // shortage within the 2 ms fade margin. Try the strict match
             // first, then check for a changing tone with steady background.
-            if self.debt == 0 && needed <= SHORT + 96 {
+            if self.debt == 0 && needed <= SHORT + FADE {
                 period = SHORT;
             } else {
                 if lower > FRAMES {

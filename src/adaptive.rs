@@ -23,6 +23,7 @@ pub(crate) struct Adaptive {
     check: Instant,
     stable: Instant,
     calm_since: Instant,
+    recent_gap: Option<(Instant, u32)>,
     pub jitter: u32,
     pub target: u32,
     interrupted: bool,
@@ -37,6 +38,7 @@ impl Adaptive {
             check: now,
             stable: now,
             calm_since: now,
+            recent_gap: None,
             jitter: 0,
             target: 35,
             interrupted: false,
@@ -69,6 +71,7 @@ impl Adaptive {
                 // capture batch. Ignore reordering without a timing gap.
                 if missing >= 3 && delta >= Duration::from_millis(20) {
                     let pause_ms = delta.as_millis() as u32;
+                    self.recent_gap = Some((now, pause_ms));
                     let margin = (pause_ms.div_ceil(5) * 5 + 10).min(65);
                     if self.target <= margin {
                         self.target = margin;
@@ -86,12 +89,31 @@ impl Adaptive {
             } else {
                 // A stopped source has no delivery clock.
                 self.samples.clear();
+                self.recent_gap = None;
                 self.stable = now;
                 self.calm_since = now;
                 self.interrupted = false;
             }
         }
         self.last = Some((seq, now));
+    }
+
+    // A missing run may be fixed by parity alone. Only budget an extra
+    // round trip when a retry is considered for a fresh gap. The next
+    // packet cannot change the deadline of an already outstanding request.
+    pub fn allow_retry(&mut self, now: Instant, rtt_ms: u32) {
+        let Some((seen, pause_ms)) = self.recent_gap.take() else {
+            return;
+        };
+        if now.saturating_duration_since(seen) >= Duration::from_millis(20) {
+            return;
+        }
+        // Same 1 ms reorder wait and 2 ms scheduling margin as Queue::retries.
+        let margin = ((pause_ms + rtt_ms.min(65) + 3).div_ceil(5) * 5).min(65);
+        if self.target < margin {
+            self.target = margin;
+            self.stable = now;
+        }
     }
 
     pub fn interrupt(&mut self) {
@@ -309,6 +331,29 @@ fn retry_reserve_tracks_missing_batches_but_ignores_reordering_and_pauses() {
         let mut ctl = Adaptive::new(start);
         ctl.note(1, start);
         ctl.note(2 + lost, start + Duration::from_millis(delay_ms));
+        assert_eq!(ctl.target, expected);
+    }
+}
+
+#[test]
+fn spare_time_tracks_retry_rtt_once_and_expires_with_the_gap() {
+    let now = Instant::now();
+    for (rtt, wait, expected) in [
+        (5, 1, 40),
+        (8, 1, 45),
+        (14, 1, 50),
+        (u32::MAX, 1, 65),
+        (14, 21, 40),
+    ] {
+        let mut ctl = Adaptive::new(now);
+        ctl.note(1, now);
+        let arrival = now + Duration::from_millis(30);
+        ctl.note(6, arrival);
+        assert_eq!(ctl.target, 40);
+        let at = arrival + Duration::from_millis(wait);
+        ctl.allow_retry(at, rtt);
+        assert_eq!(ctl.target, expected);
+        ctl.allow_retry(at, 60);
         assert_eq!(ctl.target, expected);
     }
 }

@@ -161,3 +161,46 @@ fn no_retry_budget_when_a_callback_would_exhaust_the_queue() {
     q.tick(r.origin + Duration::from_millis(3));
     assert_eq!((q.cursor(), q.lost), (2, 1));
 }
+
+#[test]
+fn retry_uses_scheduled_frames_only_while_the_same_output_is_playing() {
+    let ring = Ring::new(App::new(PathBuf::new()));
+    let mut q = Queue::with_fec(ring.clone(), true);
+    let t = ring.origin;
+    let ms = Duration::from_millis;
+    ring.playing.store(true, Release);
+    ring.write.store(200, Release);
+    q.push_at(1, &[45; PCM], t);
+    assert!(q.retries(t + ms(1), 5).is_empty());
+    // 200 source frames and 60 scheduled output frames cover the next
+    // 240-frame callback. At 1 ms, 9 ms remain for a 5 ms round trip.
+    ring.bridge_left.store(60, Relaxed);
+    assert_eq!(ring.remaining(t + ms(1), 0), ms(9));
+    assert_eq!(q.retries(t + ms(1), 5)[0].0, 0);
+    ring.app.mode.store(1, Relaxed);
+    assert!(q.retries(t + ms(1), 5).is_empty());
+    ring.app.mode.store(AUTO, Relaxed);
+    ring.begin_output();
+    assert_eq!(ring.bridge_left.load(Relaxed), 0);
+}
+
+#[test]
+fn clock_margin_leaves_one_complete_callback_before_releasing_a_gap() {
+    let ring = Ring::new(App::new(PathBuf::new()));
+    let mut q = Queue::with_fec(ring.clone(), true);
+    let t = ring.origin;
+    let ms = Duration::from_millis;
+    ring.playing.store(true, Release);
+    ring.write.store(u64::from(FRAMES + 3), Release);
+    q.push_at(1, &[33; PCM], t);
+    assert!(q.retries(t + ms(1), 5).is_empty());
+    ring.write.store(u64::from(FRAMES + 4), Release);
+    assert_eq!(q.retries(t + ms(1), 5)[0].0, 0);
+    ring.mark_requested(0);
+    q.tick(t + ms(4));
+    assert_eq!(q.cursor(), 0);
+    ring.read.store(FRAMES + 2, Release);
+    ring.rendered_us.store(5000, Release);
+    q.push_at(0, &[44; PCM], t + ms(6));
+    assert_eq!((q.after_request, q.received, q.lost), (1, 1, 0));
+}
