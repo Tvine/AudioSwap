@@ -1,19 +1,23 @@
 //! Single producer, single consumer. The callback never allocates, locks or waits.
+mod bridge;
 #[cfg(test)]
 mod clock_tests;
 mod conceal;
 #[cfg(test)]
 mod fec_tests;
 mod resample;
+#[cfg(test)]
+mod signal_tests;
 
 use super::*;
 use adaptive::Adaptive;
+use bridge::{Bridge, MAX_BRIDGE};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 const FRAMES: u32 = 240;
 // Keep the full playback capacity and a protected history for the filter
 // and short bridges. The power-of-two storage also spans u32 cursor wraps.
 const CAPACITY: u32 = 16384;
-const SIZE: u32 = (CAPACITY + MAX_BRIDGE + resample::RADIUS).next_power_of_two();
+const SIZE: u32 = (CAPACITY + 2 * MAX_BRIDGE + resample::RADIUS).next_power_of_two();
 pub struct Ring {
     kernel: resample::Kernel,
     samples: Box<[AtomicU32]>,
@@ -567,72 +571,6 @@ fn scale_stereo(samples: [f32; 2], gain: f32) -> u32 {
     (samples[0] * gain) as i16 as u16 as u32 | (((samples[1] * gain) as i16 as u32) << 16)
 }
 
-// Only bridge a brief shortage during continuous playback. Fold a matching
-// piece of recent stereo history into the next callback without moving the
-// consumer cursor backwards. Never loop across a prolonged pause.
-const MAX_BRIDGE: u32 = 480;
-#[derive(Default)]
-struct Bridge {
-    left: u32,
-    span: u32,
-    overlap: u32,
-    cooldown: u32,
-}
-
-impl Bridge {
-    fn prepare(&mut self, ring: &Ring, pos: u32, available: u32, count: u32) {
-        let needed = (count + 96).saturating_sub(available);
-        if self.left > 0
-            || needed == 0
-            || available < 2
-            || self.cooldown > 0
-            || needed > MAX_BRIDGE + 96
-        {
-            return;
-        }
-        self.overlap = 96.min(available - 1);
-        let period = match_period(
-            ring,
-            pos.wrapping_add(self.overlap),
-            needed.clamp(FRAMES, MAX_BRIDGE),
-            MAX_BRIDGE,
-        );
-        // Avoid replaying an isolated transient into a quiet or silent tail.
-        let peak = |end: u32, length: u32| {
-            (1..=length).fold(0.0f32, |peak, i| {
-                let [l, r] = ring.sample(end.wrapping_sub(i));
-                peak.max(l.abs()).max(r.abs())
-            })
-        };
-        let near = peak(pos.wrapping_add(self.overlap), self.overlap + 48);
-        if peak(pos, period) > (3. * near).max(64.) {
-            return;
-        }
-        self.span = period;
-        self.left = period;
-        // Limit sustained expansion to the 0.5% playback-rate correction
-        // budget. The bridge cannot continuously repeat a failing source.
-        self.cooldown = period * 200;
-        ring.thin.store(true, Relaxed);
-    }
-
-    fn sample(&mut self, ring: &Ring, pos: u32, fraction: f32, end: u32) -> [f32; 2] {
-        let k = self.span - self.left;
-        let before = pos.wrapping_sub(self.left);
-        let mut sample = ring.interpolate(before, fraction, end);
-        self.left -= 1;
-        if k < self.overlap {
-            let at = pos.wrapping_add(k);
-            let current = ring.interpolate(at, fraction, end);
-            let t = smooth((k + 1) as f32 / self.overlap as f32);
-            for j in 0..2 {
-                sample[j] = current[j] + (sample[j] - current[j]) * t;
-            }
-        }
-        sample
-    }
-}
-
 #[derive(Default)]
 pub struct Renderer {
     playing: bool,
@@ -762,7 +700,7 @@ impl Renderer {
         } else {
             0.
         };
-        self.bridge.cooldown = self.bridge.cooldown.saturating_sub(count);
+        self.bridge.advance(count);
         if mode == AUTO && self.playing && self.stable >= 4800 && blend == 0 {
             self.bridge.prepare(ring, r, w.wrapping_sub(r), count);
         }

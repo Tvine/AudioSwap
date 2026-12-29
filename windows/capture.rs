@@ -1,4 +1,5 @@
-use audioswap::{PCM, server::Sender};
+use super::packetizer::{Packetizer, idle_timeout};
+use audioswap::server::Sender;
 use std::{
     thread,
     time::{Duration, Instant},
@@ -18,7 +19,17 @@ pub fn run(mut sender: Sender) {
     let mut index = 0;
     let task = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) };
     while sender.running() {
-        if record(&mut sender).is_err() {
+        let mut packets = Packetizer::new();
+        let result = record(&mut sender, &mut packets);
+        if !sender.running() {
+            break;
+        }
+        // Device changes and invalidations can end capture mid-packet.
+        if packets.finish(|block| sender.send(block)).is_err() {
+            break;
+        }
+        sender.flush_repairs();
+        if result.is_err() {
             sender.app.set(|s| {
                 s.source = "Проверьте устройство вывода Windows".into();
                 s.peak = 0;
@@ -40,7 +51,7 @@ pub fn run(mut sender: Sender) {
     deinitialize();
 }
 
-fn record(sender: &mut Sender) -> anyhow::Result<()> {
+fn record(sender: &mut Sender, packets: &mut Packetizer) -> anyhow::Result<()> {
     let enumerator = DeviceEnumerator::new()?;
     let endpoint = || enumerator.get_default_device_for_role(&Direction::Render, &Role::Multimedia);
     let device = endpoint()?;
@@ -61,42 +72,37 @@ fn record(sender: &mut Sender) -> anyhow::Result<()> {
     let event = client.set_get_eventhandle()?;
     let input = client.get_audiocaptureclient()?;
     let mut buffer = vec![0; client.get_buffer_size()? as usize * 4];
-    let mut frame = [0; PCM];
-    let mut position = 0;
+    let idle = idle_timeout(client.get_device_period().ok().map(|p| p.0));
+    let mut last_input = None;
     client.start_stream()?;
     sender.app.set(|s| s.source = name);
     let mut last_check = Instant::now();
     while sender.running() {
-        if event.wait_for_event(80).is_err() {
-            sender.app.set(|s| s.peak = 0);
-            if position > 0 {
-                frame[position..].fill(0);
-                sender.send(&frame)?;
-                position = 0;
-            }
-        }
+        let wait = last_input.map_or(80, |last: Instant| {
+            idle.saturating_sub(last.elapsed()).as_millis().max(1) as u32
+        });
+        let _ = event.wait_for_event(wait);
+        // Drain the driver first. A late wakeup must not insert padding in
+        // the middle of continuous audio already waiting in WASAPI.
         while sender.running() && input.get_next_packet_size()?.unwrap_or(0) > 0 {
             let (n, info) = input.read_from_device(&mut buffer)?;
             if n == 0 {
                 break;
             }
-            let mut data = &mut buffer[..n as usize * 4];
+            let data = &mut buffer[..n as usize * 4];
             if info.flags.silent {
                 data.fill(0)
             }
-            if info.flags.data_discontinuity {
-                position = 0
-            }
-            while !data.is_empty() {
-                let size = (PCM - position).min(data.len());
-                frame[position..position + size].copy_from_slice(&data[..size]);
-                position += size;
-                data = &mut data[size..];
-                if position == PCM {
-                    sender.send(&frame)?;
-                    position = 0;
-                }
-            }
+            packets.push(data, info.flags.data_discontinuity, |block| {
+                sender.send(block)
+            })?;
+            last_input = Some(Instant::now());
+        }
+        if last_input.is_some_and(|t| t.elapsed() >= idle) {
+            packets.finish(|block| sender.send(block))?;
+            sender.flush_repairs();
+            sender.app.set(|s| s.peak = 0);
+            last_input = None;
         }
         if last_check.elapsed() >= Duration::from_millis(800) {
             if endpoint()?.get_id()? != id {

@@ -99,5 +99,6 @@ fn clock_and_delay_sweep() {
     // 0.3.2 measured 336 ppm on the clean link, 1048 underruns and
     // 185690 silent frames overall. Allow for cross-platform rounding.
     assert!(rate[0] < 5. && rate[1] < 20. && rate[2] < 30.);
-    assert!(empty < 340 && silence < 30_000);
+    // 0.3.4 measured 227 underruns and 12994 silent frames.
+    assert!(empty < 125 && silence < 5000);
 }

@@ -39,6 +39,14 @@ impl Sender {
         // when Winsock repeatedly reports a socket or routing error.
         let _ = self.udp.send(&bytes);
     }
+    pub fn flush_repairs(&mut self) {
+        if let Some(encoder) = &mut self.repair {
+            for (id, parity) in encoder.flush() {
+                self.transmit(id, &parity);
+            }
+        }
+    }
+
     pub fn send(&mut self, pcm: &[u8; PCM]) -> Result<()> {
         let n = self.seq;
         ensure!(n < repair::REPAIR);

@@ -79,6 +79,12 @@ impl Encoder {
         packets.into_iter().flatten()
     }
 
+    // A final group may still have repairs scheduled for the next WASAPI
+    // batch when the endpoint stops. Keep partial groups intact for resume.
+    pub fn flush(&mut self) -> impl Iterator<Item = (u64, Block)> + use<> {
+        std::mem::take(&mut self.due).into_iter().flatten()
+    }
+
     fn pair(&mut self, n: u64, pcm: &Block, fast: bool) -> Option<(u64, Block)> {
         let lane = (n & 1) as usize;
         if n & 2 == 0 {
@@ -94,5 +100,30 @@ impl Encoder {
             self.due[lane] = Some(parity);
             None
         }
+    }
+}
+
+#[test]
+fn idle_flush_never_reissues_a_repair_or_breaks_a_partial_group() {
+    for dual in [false, true] {
+        let mut normal = Encoder::new(dual);
+        let mut paused = Encoder::new(dual);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for n in 0..24 {
+            let frame = [n as u8; PCM];
+            expected.extend(normal.push(n, &frame, false));
+            actual.extend(paused.push(n, &frame, false));
+            if n == 2 || n % 4 == 3 {
+                actual.extend(paused.flush());
+                assert!(paused.flush().next().is_none());
+            }
+            if n % 4 == 3 {
+                assert_eq!(actual.len(), (n as usize).div_ceil(2));
+            }
+        }
+        expected.extend(normal.push(24, &[0; PCM], false));
+        expected.extend(normal.push(25, &[0; PCM], false));
+        assert_eq!(actual, expected);
     }
 }
