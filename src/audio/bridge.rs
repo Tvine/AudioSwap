@@ -1,5 +1,6 @@
 //! Overlap-add for a short shortage of audio during continuous playback.
 //! The output callback reads only published PCM and never rewinds the cursor.
+mod mixed;
 use super::{FRAMES, Ring, match_period, smooth};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -15,6 +16,7 @@ pub(super) struct Bridge {
     pub(super) left: u32,
     pub(super) span: u32,
     overlap: u32,
+    diffuse: [bool; 2],
     debt: u32,
     start: u32,
     tail: u32,
@@ -81,21 +83,29 @@ impl Bridge {
         let seam = pos.wrapping_add(overlap);
         let limit = if needed <= SHORT { max.min(SHORT) } else { max };
         let lower = needed.clamp(FRAMES, limit);
+        let mut diffuse = [false; 2];
         let mut period = match_period(ring, seam, lower, limit);
         if (self.debt > 0 || period > SHORT || needed > SHORT + 96) && !repeats(ring, seam, period)
         {
             // Keep the original short crossfade for a first, non-periodic
-            // shortage within the 2 ms fade margin. Extra insertions require
-            // a complete matching cycle, even if a shorter one would fit.
+            // shortage within the 2 ms fade margin. Try the strict match
+            // first, then check for a changing tone with steady background.
             if self.debt == 0 && needed <= SHORT + 96 {
                 period = SHORT;
             } else {
-                if lower == FRAMES {
-                    return;
+                if lower > FRAMES {
+                    period = match_period(ring, seam, FRAMES, lower - 1);
                 }
-                period = match_period(ring, seam, FRAMES, lower - 1);
-                if !repeats(ring, seam, period) {
-                    return;
+                if lower == FRAMES || !repeats(ring, seam, period) {
+                    // Mixing uncorrelated channels needs at least 1 ms.
+                    if overlap < 48 {
+                        return;
+                    }
+                    let Some(fit) = mixed::find(ring, seam, lower, limit) else {
+                        return;
+                    };
+                    period = fit.period;
+                    diffuse = fit.diffuse;
                 }
             }
         }
@@ -104,6 +114,7 @@ impl Bridge {
         if (0..2).any(|c| past[c] > (3. * near[c]).max(64.)) {
             return;
         }
+        self.diffuse = diffuse;
         self.overlap = overlap;
         self.span = period;
         self.left = period;
@@ -125,6 +136,10 @@ impl Bridge {
             let t = smooth((k + 1) as f32 / self.overlap as f32);
             for j in 0..2 {
                 sample[j] = current[j] + (sample[j] - current[j]) * t;
+                // Uncorrelated background loses energy with a linear mix.
+                if self.diffuse[j] {
+                    sample[j] /= (t * t + (1. - t) * (1. - t)).sqrt();
+                }
             }
         }
         sample
@@ -179,6 +194,64 @@ mod tests {
         b.prepare(&ring, 0, 240, 864);
         assert_eq!(b.left, 0);
         assert!(!ring.thin.load(Relaxed));
+    }
+
+    fn tone_and_noise(i: i32) -> [f32; 2] {
+        let phase = i.rem_euclid(120) as f32 * std::f32::consts::TAU / 120.;
+        let r = (i as u64).wrapping_mul(0xda942042e4dd58b5);
+        let y = (r ^ (r >> 32)).wrapping_mul(0x9e3779b97f4a7c15);
+        [phase.sin() * 12000., (y >> 48) as i16 as f32 * 0.25]
+    }
+
+    #[test]
+    fn background_does_not_change_pitch_or_fade_out_at_the_join() {
+        for side in 0..2 {
+            let ring = signal(|i| {
+                let mut v = tone_and_noise(i);
+                v.rotate_left(side);
+                v
+            });
+            let mut b = Bridge::default();
+            let (mut original, mut mixed) = (0., 0.);
+            for start in (0..720).step_by(120) {
+                b.prepare(&ring, start, 240, 864);
+                assert_eq!(b.span, 720);
+                assert!(b.diffuse[1 - side] && !b.diffuse[side]);
+                for i in 0..b.span {
+                    let v = b.sample(&ring, start, 0., start + 240);
+                    assert_eq!(v[side], ring.sample(i % 120)[side]);
+                    assert!(v[1 - side].abs() < 12000.);
+                    if i < b.overlap {
+                        original += ring.sample(start + i)[1 - side].powi(2);
+                        mixed += v[1 - side].powi(2);
+                    }
+                }
+                b.advance(720 * REPAY);
+            }
+            assert!((0.85..1.15).contains(&(mixed / original).sqrt()));
+        }
+    }
+
+    #[test]
+    fn reject_transients_on_either_side_and_a_short_background_fade() {
+        for side in 0..2 {
+            let ring = signal(|i| {
+                let mut v = tone_and_noise(i);
+                if i == -30 {
+                    v[side] = 30000.;
+                }
+                v
+            });
+            let mut b = Bridge::default();
+            b.prepare(&ring, 0, 240, 864);
+            assert_eq!(b.left, 0);
+            assert!(!ring.thin.load(Relaxed));
+        }
+        let mut b = Bridge::default();
+        b.prepare(&signal(tone_and_noise), 0, 48, 672);
+        assert_eq!(b.left, 0);
+        b.prepare(&signal(|_| [0.; 2]), 0, 240, 864);
+        assert_eq!(b.left, 0);
     }
 
     #[test]

@@ -30,9 +30,9 @@ fn packet(n: u64, profile: usize) -> [u8; PCM] {
 #[test]
 #[ignore = "320 stereo signal and delivery profiles with real filtering"]
 fn stereo_signal_sweep() {
-    // Measured on 0.3.4: 85, 83, 83, 85 underruns respectively. Allow
-    // rounding differences. Unrelated channels should keep the short fade.
-    for (profile, limit) in [55, 55, 87, 89].into_iter().enumerate() {
+    // Measured on 0.3.5: 43, 43, 83, 85 underruns respectively. Allow
+    // rounding differences and bound silence as well as event counts.
+    for (profile, limit) in [55, 55, 58, 58].into_iter().enumerate() {
         let data: Vec<_> = (0..1800).map(|i| packet(i, profile)).collect();
         let mut empties = 0;
         let mut quiet = 0;
@@ -90,8 +90,9 @@ fn stereo_signal_sweep() {
             "profile={profile} trials=80 underruns={empties} silent_frames={quiet} max_step={worst}"
         );
         assert!(empties <= limit);
-        if profile < 2 {
-            assert!(quiet < 40000 && worst < 1200);
+        assert!(quiet < 40000);
+        if profile < 3 {
+            assert!(worst < 1200);
         }
     }
 }

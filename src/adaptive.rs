@@ -22,6 +22,7 @@ pub(crate) struct Adaptive {
     samples: VecDeque<(Instant, u32)>,
     check: Instant,
     stable: Instant,
+    calm_since: Instant,
     pub jitter: u32,
     pub target: u32,
     interrupted: bool,
@@ -35,6 +36,7 @@ impl Adaptive {
             samples: VecDeque::with_capacity(LIMIT),
             check: now,
             stable: now,
+            calm_since: now,
             jitter: 0,
             target: 35,
             interrupted: false,
@@ -67,6 +69,7 @@ impl Adaptive {
                 // A stopped source has no delivery clock.
                 self.samples.clear();
                 self.stable = now;
+                self.calm_since = now;
                 self.interrupted = false;
             }
         }
@@ -98,6 +101,7 @@ impl Adaptive {
             .unwrap_or(0);
         self.target = (self.target + 5).min(65).max(reserve(floor, worst));
         self.stable = now;
+        self.calm_since = now;
         self.interrupted = false;
     }
 
@@ -118,6 +122,7 @@ impl Adaptive {
             .is_none_or(|(_, t)| now.saturating_duration_since(t) > Duration::from_millis(150))
         {
             self.stable = now;
+            self.calm_since = now;
             self.interrupted = false;
             self.jitter = 0;
             return;
@@ -141,12 +146,25 @@ impl Adaptive {
         let needed = (floor + self.jitter.saturating_sub(1).div_ceil(5) * 5)
             .max(reserve(floor, repeated))
             .min(65);
+        // Drain excess reserve only after sustained, low-jitter delivery.
+        // Leave the last two steps on the conservative schedule. The rate
+        // controller still converges gradually, without dropping PCM.
+        if self.interrupted || needed > floor || self.samples.iter().any(|&(_, lag)| lag > 10) {
+            self.calm_since = now;
+        }
+        let shrink_after = if self.target > floor + 10
+            && now.saturating_duration_since(self.calm_since) >= 5 * SECOND
+        {
+            Duration::from_millis(2500)
+        } else {
+            10 * SECOND
+        };
         if self.interrupted || self.target < needed {
             self.target = (self.target + 5).min(65);
             self.stable = now;
         } else if self.target == needed {
             self.stable = now;
-        } else if now.saturating_duration_since(self.stable) >= 10 * SECOND {
+        } else if now.saturating_duration_since(self.stable) >= shrink_after {
             self.target -= 5;
             self.stable = now;
         }
@@ -204,4 +222,41 @@ fn output_recovers_gradually() {
     assert_eq!(tuner.sample(now + 33 * SECOND, 0), Some(3));
     assert_eq!(tuner.sample(now + 63 * SECOND, 0), Some(2));
     assert_eq!(tuner.sample(now + 93 * SECOND, 0), None);
+}
+
+#[test]
+fn excess_reserve_only_decays_quickly_after_continuous_delivery() {
+    let start = Instant::now();
+    for interrupted in [false, true] {
+        let mut ctl = Adaptive::new(start);
+        ctl.target = 65;
+        for i in 0..=1600 {
+            let time = start + Duration::from_millis(i * 5);
+            if interrupted && i == 800 {
+                ctl.starved(time, 25);
+            }
+            ctl.note(i, time);
+            ctl.update(time, 25);
+            if i < 1000 || interrupted {
+                assert_eq!(ctl.target, 65);
+            }
+        }
+        assert_eq!(ctl.target, if interrupted { 65 } else { 55 });
+    }
+}
+
+#[test]
+fn playback_pause_is_not_evidence_of_a_recovered_link() {
+    let start = Instant::now();
+    let mut ctl = Adaptive::new(start);
+    ctl.target = 65;
+    ctl.note(0, start);
+    ctl.note(1, start + 30 * SECOND);
+    ctl.update(start + 30 * SECOND, 25);
+    for i in 1..900 {
+        let now = start + 30 * SECOND + Duration::from_millis(i * 5);
+        ctl.note(i + 1, now);
+        ctl.update(now, 25);
+    }
+    assert_eq!(ctl.target, 65);
 }

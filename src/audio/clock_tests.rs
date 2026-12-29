@@ -102,3 +102,62 @@ fn clock_and_delay_sweep() {
     // 0.3.4 measured 227 underruns and 12994 silent frames.
     assert!(empty < 125 && silence < 5000);
 }
+
+#[test]
+#[ignore = "buffer recovery after a ten-second train of late capture batches"]
+fn reserve_after_wifi_recovers() {
+    // At 20 s the link starts holding groups of packets for up to 65 ms,
+    // then clears at 30 s. Measure both target and real queue depth. A
+    // short display value alone does not ensure better video sync.
+    for cb in [5u64, 10, 20, 30] {
+        let floor = adaptive::floor_ms(cb as u32 * 48);
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut queue = Queue::with_fec(ring.clone(), true);
+        let mut render = Renderer::default();
+        let mut out = vec![0; cb as usize * 96];
+        let mut n = 0;
+        let mut empty = 0;
+        let mut samples = 0;
+        let mut depth = 0u64;
+        let mut highest = 0;
+        for t in (0..100_000u64).step_by(cb as usize) {
+            loop {
+                let sent = n / 2 * 10;
+                let late = if (20_000..30_000).contains(&sent) {
+                    65u64.saturating_sub((sent + 40) % 710)
+                } else {
+                    0
+                };
+                if sent + late > t {
+                    break;
+                }
+                let now = ring.origin + Duration::from_millis(sent + late);
+                queue.push_at(n, &[64; PCM], now);
+                queue.tick(now);
+                n += 1;
+            }
+            render.render_at(&ring, &mut out, ring.origin + Duration::from_millis(t));
+            let target = ring.target.load(Relaxed);
+            assert!((floor..=65).contains(&target));
+            highest = highest.max(target);
+            if t < 31_000 {
+                empty = queue.diagnostics(true).underruns;
+            } else {
+                assert!(out.iter().all(|&x| x > 12000));
+            }
+            if t >= 90_000 {
+                assert_eq!(target, floor);
+                depth += u64::from(ring.queued());
+                samples += 1;
+            }
+        }
+        let avg = depth as f64 / (48 * samples) as f64;
+        println!(
+            "recovery callback_ms={cb} peak_ms={highest} settled_target_ms={floor} mean_queue_ms={avg:.1}"
+        );
+        assert_eq!(highest, 65);
+        assert!(avg < 30.);
+        assert_eq!(queue.diagnostics(true).underruns, empty);
+        assert_eq!((queue.lost, queue.overflows), (0, 0));
+    }
+}
