@@ -57,6 +57,24 @@ impl Adaptive {
             let delta = now.saturating_duration_since(time);
             if delta < Duration::from_millis(150) {
                 let elapsed = delta.as_micros() as u64;
+                // Missing originals can leave zero timing jitter: the next
+                // packet is on time for its own sequence number. Do not count
+                // such a gap towards a fast reduction of the safety margin.
+                let missing = seq - prev - 1;
+                if missing > 0 {
+                    self.calm_since = now;
+                }
+                // A burst beyond the two-packet FEC capacity can need a
+                // retry. Cover the measured delivery break plus one 10 ms
+                // capture batch. Ignore reordering without a timing gap.
+                if missing >= 3 && delta >= Duration::from_millis(20) {
+                    let pause_ms = delta.as_millis() as u32;
+                    let margin = (pause_ms.div_ceil(5) * 5 + 10).min(65);
+                    if self.target <= margin {
+                        self.target = margin;
+                        self.stable = now;
+                    }
+                }
                 let expected = (seq - prev).saturating_mul(5000);
                 // Ignore sub-ms scheduling noise and the normal 10 ms WASAPI
                 // cadence (two 5 ms packets often arrive together).
@@ -259,4 +277,38 @@ fn playback_pause_is_not_evidence_of_a_recovered_link() {
         ctl.update(now, 25);
     }
     assert_eq!(ctl.target, 65);
+}
+
+#[test]
+fn timely_packet_after_a_gap_is_not_evidence_of_a_clean_link() {
+    let start = Instant::now();
+    let mut ctl = Adaptive::new(start);
+    ctl.target = 65;
+    for i in 0..=1600 {
+        let now = start + Duration::from_millis(i * 5);
+        if i != 800 {
+            ctl.note(i, now);
+        }
+        ctl.update(now, 25);
+    }
+    assert_eq!(ctl.jitter, 0);
+    assert_eq!(ctl.target, 65);
+}
+
+#[test]
+fn retry_reserve_tracks_missing_batches_but_ignores_reordering_and_pauses() {
+    let start = Instant::now();
+    for (lost, delay_ms, expected) in [
+        (2, 20, 35),
+        (4, 10, 35),
+        (4, 30, 40),
+        (8, 50, 60),
+        (16, 90, 65),
+        (32, 170, 35),
+    ] {
+        let mut ctl = Adaptive::new(start);
+        ctl.note(1, start);
+        ctl.note(2 + lost, start + Duration::from_millis(delay_ms));
+        assert_eq!(ctl.target, expected);
+    }
 }
