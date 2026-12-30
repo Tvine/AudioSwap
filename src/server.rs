@@ -12,6 +12,7 @@ pub struct Sender {
     repair: Option<repair::Encoder>,
     history: Option<Arc<Mutex<History>>>,
     early_repair: Arc<AtomicBool>,
+    extra: Arc<AtomicU8>,
     live: Arc<AtomicBool>,
     ready: std::sync::mpsc::SyncSender<()>,
     pub app: Arc<App>,
@@ -55,7 +56,12 @@ impl Sender {
         if !self.live.load(Acquire)
             && let Some(encoder) = &mut self.repair
         {
-            for (id, parity) in encoder.push(n, pcm, self.early_repair.load(Relaxed)) {
+            for (id, parity) in encoder.encode(
+                n,
+                pcm,
+                self.early_repair.load(Relaxed),
+                self.extra.load(Relaxed),
+            ) {
                 self.transmit(id, &parity);
             }
         }
@@ -265,21 +271,24 @@ impl Server {
         let can_push = can_switch && join.push_v1;
         let (ready, wake) = std::sync::mpsc::sync_channel(1);
         let live = Arc::new(AtomicBool::new(false));
-        let dual = can_push && join.fec_4_2;
-        let reply = if dual {
-            Reply::ReadyFec
+        let (fec, reply) = if can_push && join.fec_4_2 && join.sliding_v1 {
+            (repair::Scheme::Sliding, Reply::ReadySliding)
+        } else if can_push && join.fec_4_2 {
+            (repair::Scheme::Dual, Reply::ReadyFec)
         } else if can_push {
-            Reply::ReadyPush
+            (repair::Scheme::Pairs, Reply::ReadyPush)
         } else if can_switch {
-            Reply::ReadyLive
+            (repair::Scheme::Pairs, Reply::ReadyLive)
         } else if join.retry_v1 {
-            Reply::ReadyRetry
+            (repair::Scheme::Pairs, Reply::ReadyRetry)
         } else {
-            Reply::Ready
+            (repair::Scheme::Pairs, Reply::Ready)
         };
         send(&mut tls, &reply)?;
         self.app.set(|s| s.connected = true);
         let alive = Arc::new(AtomicBool::new(true));
+        let extra = Arc::new(AtomicU8::new(0));
+        let mut feedback = repair::Feedback::default();
         let output = Sender {
             udp,
             session,
@@ -288,7 +297,8 @@ impl Server {
             live: live.clone(),
             ready,
             early_repair: early_repair.clone(),
-            repair: (dual || join.xor_pairs).then(|| repair::Encoder::new(dual)),
+            extra: extra.clone(),
+            repair: (fec.dual() || join.xor_pairs).then(|| repair::Encoder::with_scheme(fec)),
             app: self.app.clone(),
             alive: alive.clone(),
         };
@@ -302,6 +312,17 @@ impl Server {
                 let stat: Stats = receive(&mut tls)?;
                 let mode = stat.mode.min(if join.retry_v1 { AUTO } else { 2 });
                 early_repair.store(repair::early(mode, stat.buffer), Relaxed);
+                if fec == repair::Scheme::Sliding {
+                    let requested = if stat.wait_from.is_some() {
+                        0
+                    } else {
+                        stat.retry.len()
+                    };
+                    let strength =
+                        feedback.update(Instant::now(), stat.recovered, stat.lost, requested);
+                    // The 15 ms game profile cannot wait for delayed rows.
+                    extra.store(if mode == 0 { 0 } else { strength }, Relaxed);
+                }
                 let mut reply = Reply::Pong;
                 bytes.clear();
                 if let Some(cache) = &history {

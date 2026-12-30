@@ -1,8 +1,13 @@
-//! Negotiated 4+2 parity, or two interleaved XOR pairs with older peers.
+//! Negotiated sliding protection, fixed 4+2 parity, or legacy XOR pairs.
 //! The high bit of the authenticated sequence number separates repair nonces
 //! from audio nonces. Repair packets never occupy a position on the audio timeline.
 pub(crate) mod dual;
+#[cfg(not(target_os = "android"))]
+mod feedback;
+pub(crate) mod sliding;
 use crate::PCM;
+#[cfg(not(target_os = "android"))]
+pub(crate) use feedback::Feedback;
 
 pub const REPAIR: u64 = 1 << 63;
 pub type Block = [u8; PCM];
@@ -11,18 +16,30 @@ pub fn xor(a: &Block, b: &Block) -> Block {
     std::array::from_fn(|i| a[i] ^ b[i])
 }
 
-// Only complete groups can have dual parity. Both parity packets describe
-// the same frontier. Legacy pairs each describe a different last packet.
-pub fn last_data(id: u64, dual: bool) -> Option<u64> {
-    let n = id & !REPAIR;
-    if id & REPAIR == 0 {
-        Some(n)
-    } else if n & 2 != 0 {
-        None
-    } else if dual {
-        Some(n | 3)
-    } else {
-        Some(n + 2)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Scheme {
+    Pairs,
+    Dual,
+    Sliding,
+}
+impl Scheme {
+    pub fn dual(self) -> bool {
+        self != Self::Pairs
+    }
+
+    // Only the negotiated extension uses the two previously reserved
+    // repair IDs. R/S end at the first two PCM blocks of this group.
+    pub fn last_data(self, id: u64) -> Option<u64> {
+        let n = id & !REPAIR;
+        if id & REPAIR == 0 {
+            Some(n)
+        } else if n & 2 != 0 {
+            (self == Self::Sliding).then_some((n & !3) + 1)
+        } else if self.dual() {
+            Some(n | 3)
+        } else {
+            Some(n + 2)
+        }
     }
 }
 
@@ -35,28 +52,47 @@ pub fn early(mode: u8, buffer_ms: u32) -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub struct Encoder {
-    dual: bool,
+    scheme: Scheme,
+    window: Option<Box<sliding::Window>>,
     first: [Block; 2],
     due: [Option<(u64, Block)>; 2],
 }
 
 #[cfg(not(target_os = "android"))]
 impl Encoder {
+    #[cfg(test)]
     pub fn new(dual: bool) -> Self {
+        Self::with_scheme(if dual { Scheme::Dual } else { Scheme::Pairs })
+    }
+
+    pub fn with_scheme(scheme: Scheme) -> Self {
         Self {
-            dual,
+            scheme,
+            window: (scheme == Scheme::Sliding).then(Box::default),
             first: [[0; PCM]; 2],
             due: [None, None],
         }
     }
 
+    #[cfg(test)]
     pub fn push(
         &mut self,
         n: u64,
         pcm: &Block,
         fast: bool,
     ) -> impl Iterator<Item = (u64, Block)> + use<> {
-        let packets = if self.dual {
+        self.encode(n, pcm, fast, 0)
+    }
+
+    pub fn encode(
+        &mut self,
+        n: u64,
+        pcm: &Block,
+        fast: bool,
+        extra: u8,
+    ) -> impl Iterator<Item = (u64, Block)> + use<> {
+        let delayed = self.window.as_mut().and_then(|w| w.push(n, pcm));
+        let packets = if self.scheme.dual() {
             let index = (n % 4) as usize;
             if index == 0 {
                 self.first = [[0; PCM]; 2];
@@ -64,7 +100,13 @@ impl Encoder {
             dual::accumulate(&mut self.first, index, pcm);
             if index == 3 {
                 let base = REPAIR | (n - 3);
-                self.due = [Some((base, self.first[0])), Some((base + 1, self.first[1]))];
+                if let Some(window) = &mut self.window
+                    && extra > 0
+                {
+                    self.due[0] = window.schedule(base, &self.first, extra, fast);
+                } else {
+                    self.due = [Some((base, self.first[0])), Some((base + 1, self.first[1]))];
+                }
             }
             // Even when the mode changes mid-group, a deferred pair must
             // leave before the next pair can overwrite it.
@@ -76,13 +118,18 @@ impl Encoder {
         } else {
             [self.pair(n, pcm, fast), None]
         };
-        packets.into_iter().flatten()
+        delayed.into_iter().chain(packets.into_iter().flatten())
     }
 
     // A final group may still have repairs scheduled for the next WASAPI
     // batch when the endpoint stops. Keep partial groups intact for resume.
     pub fn flush(&mut self) -> impl Iterator<Item = (u64, Block)> + use<> {
-        std::mem::take(&mut self.due).into_iter().flatten()
+        let pending = self.window.as_mut().map(|w| std::mem::take(&mut w.pending));
+        pending
+            .into_iter()
+            .flatten()
+            .chain(std::mem::take(&mut self.due))
+            .flatten()
     }
 
     fn pair(&mut self, n: u64, pcm: &Block, fast: bool) -> Option<(u64, Block)> {

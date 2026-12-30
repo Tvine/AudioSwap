@@ -214,6 +214,8 @@ struct Join {
     push_v1: bool,
     #[serde(default)]
     fec_4_2: bool,
+    #[serde(default)]
+    sliding_v1: bool,
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -224,6 +226,7 @@ enum Reply {
     ReadyLive,
     ReadyPush,
     ReadyFec,
+    ReadySliding,
     Flow { next: u64, count: u8, ack: bool },
     Live { next: u64, count: u8 },
     Pong,

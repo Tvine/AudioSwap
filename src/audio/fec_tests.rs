@@ -109,7 +109,7 @@ fn changing_send_schedule_keeps_unique_parity_ids_and_weights() {
         for (id, block) in enc.push(n, &[0x80; PCM], n % 8 < 4) {
             let base = id & !REPAIR & !3;
             assert_eq!(n, base + if base.is_multiple_of(8) { 3 } else { 4 });
-            assert_eq!(repair::last_data(id, true), Some(base + 3));
+            assert_eq!(repair::Scheme::Dual.last_data(id), Some(base + 3));
             assert_eq!(block, [if id & 1 == 0 { 0 } else { 0xd3 }; PCM]);
             ids.push(id);
         }

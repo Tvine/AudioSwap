@@ -2,6 +2,7 @@ mod playout;
 
 use super::*;
 use audio::{Queue, Renderer, Ring};
+use repair::Scheme;
 use server::{Sender, Server};
 
 #[test]
@@ -276,7 +277,14 @@ fn unrecoverable_gap_is_counted_and_duplicate_parity_ignored() {
 fn legacy_protocol_omits_repair_capability() {
     let join: Join =
         serde_json::from_str(r#"{"phone":"Android","port":48532,"token":"test"}"#).unwrap();
-    assert!(!join.xor_pairs && !join.retry_v1 && !join.live_v1 && !join.push_v1 && !join.fec_4_2);
+    assert!(
+        !join.xor_pairs
+            && !join.retry_v1
+            && !join.live_v1
+            && !join.push_v1
+            && !join.fec_4_2
+            && !join.sliding_v1
+    );
     let stats: Stats =
         serde_json::from_str(r#"{"mode":1,"received":10,"lost":2,"buffer":35,"rtt":4}"#).unwrap();
     assert_eq!(stats.recovered, 0);
@@ -364,11 +372,19 @@ fn simulated_udp_and_deadline_retries() {
         (1, 20, 11),
     ] {
         let mut baseline = 0;
-        for (retry, dual) in [(false, false), (true, false), (true, true)] {
+        for (retry, fec) in [
+            (false, Scheme::Pairs),
+            (true, Scheme::Pairs),
+            (true, Scheme::Dual),
+            (true, Scheme::Sliding),
+        ] {
             let (remaining, underruns, after_request) =
-                simulate_udp(rate, period, seed, retry, dual, None);
+                simulate_udp(rate, period, seed, retry, fec, None);
             if retry {
                 assert!(after_request > 0 && remaining < baseline);
+                if fec == Scheme::Sliding {
+                    assert!(remaining <= u64::from(rate == 5) * 2);
+                }
                 if rate == 1 {
                     assert!(remaining < 10);
                     assert_eq!(underruns, 0);
@@ -409,7 +425,7 @@ fn burst_matrix(
                         jitter,
                     };
                     let (remaining, underruns, _) =
-                        simulate_udp(1, period, 0, true, true, Some(burst));
+                        simulate_udp(1, period, 0, true, Scheme::Sliding, Some(burst));
                     missed += remaining;
                     empty += underruns;
                     trials += 1;
@@ -459,7 +475,8 @@ fn clustered_udp_drops_keep_time_for_retries() {
                 packets: 20_000,
                 jitter: false,
             };
-            let (remaining, underruns, _) = simulate_udp(1, period, 0, true, true, Some(burst));
+            let (remaining, underruns, _) =
+                simulate_udp(1, period, 0, true, Scheme::Sliding, Some(burst));
             let limit = match run {
                 1 | 2 => 0,
                 4 => 2,
@@ -471,12 +488,41 @@ fn clustered_udp_drops_keep_time_for_retries() {
     }
 }
 
+#[test]
+#[ignore = "compare fixed and feedback-controlled FEC in Auto, with no retransmission"]
+fn protection_without_retries() {
+    let mut totals = [(0, 0); 2];
+    for length in [2, 3, 4] {
+        for period in [4, 5, 10, 20, 30] {
+            for phase in 0..4 {
+                let burst = LossBurst {
+                    length,
+                    phase,
+                    rtt_ms: 0,
+                    packets: 6000,
+                    jitter: false,
+                };
+                for (i, scheme) in [Scheme::Dual, Scheme::Sliding].into_iter().enumerate() {
+                    let (lost, empty, resent) =
+                        simulate_udp(1, period, 0, false, scheme, Some(burst));
+                    assert_eq!(resent, 0);
+                    totals[i].0 += lost;
+                    totals[i].1 += empty;
+                }
+            }
+        }
+    }
+    println!("60 trials per scheme, 3600 dropped originals, no retries: (lost, empty) {totals:?}");
+    assert!(totals[1].0 * 4 < totals[0].0);
+    assert!(totals[1].1 <= totals[0].1);
+}
+
 fn simulate_udp(
     rate: u64,
     period: u64,
     seed: u64,
     retry: bool,
-    dual: bool,
+    fec: Scheme,
     run: Option<LossBurst>,
 ) -> (u64, u32, u64) {
     use std::collections::VecDeque;
@@ -486,12 +532,16 @@ fn simulate_udp(
     // millisecond. Ordinary loss tests retain their original fixed schedule.
     let shift = run.filter(|b| b.jitter).map_or(0, |b| 5 * b.phase + 1);
     let ring = Ring::new(App::new(PathBuf::new()));
-    if !retry {
+    if !retry && fec == Scheme::Pairs {
         ring.app.mode.store(1, Relaxed);
     }
-    let mut queue = Queue::with_fec(ring.clone(), dual);
+    let mut queue = Queue::with_scheme(ring.clone(), fec);
     let mut render = Renderer::default();
-    let mut encoder = repair::Encoder::new(dual);
+    let mut encoder = repair::Encoder::with_scheme(fec);
+    let mut feedback = repair::Feedback::default();
+    let mut next_report = 0;
+    let mut extra = 0;
+    let mut protection = 0u64;
     let mut cache = history::History::new();
     let mut delivery = VecDeque::new();
     let key = Session::new([42; 36]);
@@ -525,11 +575,13 @@ fn simulate_udp(
                     let (seq, raw) = key.open(&mut data).unwrap();
                     queue.push_at(seq, raw, now);
                 }
-                for (seq, parity) in encoder.push(
+                for (seq, parity) in encoder.encode(
                     id,
                     &frame,
                     repair::early(ring.app.mode.load(Relaxed), ring.target.load(Relaxed)),
+                    extra,
                 ) {
+                    protection += 1;
                     let mut wire = key.seal(seq, &parity);
                     if drop_packet(seq, 2, id) {
                         continue;
@@ -545,6 +597,7 @@ fn simulate_udp(
             queue.push_at(id, pcm, now);
         }
         queue.tick(now);
+        let sent_before = requests;
         if retry && queue.waiting() {
             for (id, _) in queue.retries(now, rtt) {
                 ring.mark_requested(id);
@@ -566,12 +619,18 @@ fn simulate_udp(
                 }
             }
         }
+        // Approximate control reports at the normal cadence and on
+        // immediate requests. The live transport also probes during silence.
+        if fec == Scheme::Sliding && (ms >= next_report || requests > sent_before) {
+            extra = feedback.update(now, queue.recovered, queue.lost, requests - sent_before);
+            next_report = ms + 400;
+        }
         if (ms + shift).is_multiple_of(period) {
             render.render_at(&ring, &mut out, now);
         }
     }
     println!(
-        "burst_ms={period} drop={rate}% group={run:?} retry={retry} dual={dual} original_drops={dropped} requests={requests} after_request={} fec={} remaining={} overflows={} underruns={}",
+        "burst_ms={period} drop={rate}% group={run:?} retry={retry} scheme={fec:?} original_drops={dropped} protection={protection} requests={requests} after_request={} fec={} remaining={} overflows={} underruns={}",
         queue.after_request,
         queue.recovered - queue.after_request,
         queue.lost,

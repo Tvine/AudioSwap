@@ -7,6 +7,8 @@ mod conceal;
 mod fec_tests;
 mod resample;
 #[cfg(test)]
+mod rolling_tests;
+#[cfg(test)]
 mod signal_tests;
 
 use super::*;
@@ -164,7 +166,7 @@ pub(crate) enum Request {
 }
 
 pub struct Queue {
-    dual: bool,
+    fec: repair::Scheme,
     ring: Arc<Ring>,
     next: u64,
     end: u64,
@@ -186,12 +188,24 @@ pub struct Queue {
 
 impl Queue {
     pub fn new(ring: Arc<Ring>) -> Self {
-        Self::with_fec(ring, false)
+        Self::with_scheme(ring, repair::Scheme::Pairs)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_fec(ring: Arc<Ring>, dual: bool) -> Self {
+        Self::with_scheme(
+            ring,
+            if dual {
+                repair::Scheme::Dual
+            } else {
+                repair::Scheme::Pairs
+            },
+        )
+    }
+
+    pub(crate) fn with_scheme(ring: Arc<Ring>, fec: repair::Scheme) -> Self {
         Self {
-            dual,
+            fec,
             ring,
             next: 0,
             end: 0,
@@ -218,16 +232,51 @@ impl Queue {
             .map(|(_, data)| data)
     }
 
+    // base is the start of the newer four-packet group. IDs in the
+    // history must match exactly, including after a ring wrap or a pause.
+    fn overlapping(&self, base: u64, slot: usize) -> Option<repair::Block> {
+        let parity = |id| Self::lookup(&self.parity, id);
+        let r = parity(base + 2);
+        let s = parity(base + 3);
+        if r.is_none() && s.is_none() {
+            return None;
+        }
+        let previous = base.checked_sub(4);
+        let rows = [
+            previous.and_then(parity),
+            previous.and_then(|id| parity(id + 1)),
+            parity(base),
+            parity(base + 1),
+            r,
+            s,
+        ];
+        static ZERO: repair::Block = [0; PCM];
+        let data = std::array::from_fn(|i| match (base + i as u64).checked_sub(4) {
+            Some(id) => Self::lookup(&self.data, id),
+            None => Some(&ZERO),
+        });
+        repair::sliding::recover(slot, data, rows)
+    }
+
     fn recover(&self, n: u64) -> Option<repair::Block> {
-        if self.dual {
+        if self.fec.dual() {
             let base = n & !3;
+            let slot = (n % 4) as usize;
             let p = Self::lookup(&self.parity, base);
             let q = Self::lookup(&self.parity, base + 1);
-            if p.is_none() && q.is_none() {
-                return None;
+            if p.is_some() || q.is_some() {
+                let data = std::array::from_fn(|i| Self::lookup(&self.data, base + i as u64));
+                if let Some(pcm) = repair::dual::recover(slot, data, p, q) {
+                    return Some(pcm);
+                }
             }
-            let data = std::array::from_fn(|i| Self::lookup(&self.data, base + i as u64));
-            return repair::dual::recover((n % 4) as usize, data, p, q);
+            if self.fec == repair::Scheme::Sliding {
+                // A forward row can also rescue the preceding group.
+                return self
+                    .overlapping(base, slot + 4)
+                    .or_else(|| self.overlapping(base + 4, slot));
+            }
+            return None;
         }
         let parity = Self::lookup(&self.parity, n & !2)?;
         let other = Self::lookup(&self.data, n ^ 2)?;
@@ -336,11 +385,19 @@ impl Queue {
     // span below HISTORY so the decoder retains preceding group members.
     fn outside_window(&self, now: Instant) -> bool {
         let span = self.end - self.next;
-        if span <= self.window().max(if self.dual { 4 } else { 0 }) {
+        // In the fixed video profile the final interleaved row can
+        // arrive alongside the eighth original. Keep reordered packets
+        // until then, without moving the gap deadline or low-water mark.
+        let min_span = match self.fec {
+            repair::Scheme::Sliding if self.ring.app.mode.load(Relaxed) == 1 => 8,
+            repair::Scheme::Sliding | repair::Scheme::Dual => 4,
+            repair::Scheme::Pairs => 0,
+        };
+        if span <= self.window().max(min_span) {
             return false;
         }
         let r = &self.ring;
-        if !self.dual || r.app.mode.load(Relaxed) != AUTO || span > MAX_LIVE as u64 {
+        if !self.fec.dual() || r.app.mode.load(Relaxed) != AUTO || span > MAX_LIVE as u64 {
             return true;
         }
         let callback = Duration::from_micros(u64::from(r.burst.load(Relaxed)) * 1000 / 48);
@@ -356,6 +413,11 @@ impl Queue {
             if let Some(data) = Self::lookup(&self.data, self.next).copied() {
                 self.commit(Some(&data), false, now);
             } else if let Some(pcm) = self.recover(self.next) {
+                if self.fec == repair::Scheme::Sliding {
+                    // Preserve exact repairs for later windows, never a
+                    // prediction, gain ramp, or anything read from playback.
+                    self.data[self.next as usize % HISTORY] = Some((self.next, pcm));
+                }
                 self.commit(Some(&pcm), true, now);
             } else if expire
                 || self.outside_window(now)
@@ -453,7 +515,7 @@ impl Queue {
         let r = &self.ring;
         let auto = r.app.mode.load(Relaxed) == AUTO;
         let fresh = auto && self.adaptive.allow_retry(now, rtt);
-        let burst = auto && self.dual && self.end - self.next >= 4;
+        let burst = auto && self.fec.dual() && self.end - self.next >= 4;
         let mut batch = Vec::new();
         let trip = Duration::from_millis(u64::from(rtt.max(1)));
         let cost = trip + Duration::from_millis(2);
@@ -522,7 +584,7 @@ impl Queue {
     pub(crate) fn push_at(&mut self, id: u64, pcm: &[u8], now: Instant) {
         let parity = id & repair::REPAIR != 0;
         let n = id & !repair::REPAIR;
-        let Some(last) = repair::last_data(id, self.dual) else {
+        let Some(last) = self.fec.last_data(id) else {
             return;
         };
         if pcm.len() != PCM {
@@ -531,8 +593,18 @@ impl Queue {
         if last < self.next {
             // A late original can still unlock the rest of the same group.
             // Never play it again or replace a newer entry after wraparound.
-            if self.dual && !parity && (n | 3) >= self.next {
-                let slot = &mut self.data[n as usize % HISTORY];
+            let useful = match self.fec {
+                repair::Scheme::Sliding => (n | 3) + 4 >= self.next,
+                repair::Scheme::Dual => !parity && (n | 3) >= self.next,
+                repair::Scheme::Pairs => false,
+            };
+            if useful {
+                let slots = if parity {
+                    &mut self.parity
+                } else {
+                    &mut self.data
+                };
+                let slot = &mut slots[n as usize % HISTORY];
                 if slot.as_ref().is_none_or(|(id, _)| *id < n) {
                     *slot = Some((n, pcm.try_into().unwrap()));
                     self.drain(false, now);

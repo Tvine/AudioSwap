@@ -3,41 +3,38 @@
 //! Operate on PCM bytes only. Authentication is separate and unchanged.
 use super::Block;
 
-// Precompute multiplications by the four weights (1, 2, 4, 8) and their
-// XORs. The inverse tables use the same byte representation (0x11d).
-const fn tables(inverse: bool) -> [[u8; 256]; 16] {
-    let mut rows = [[0; 256]; 16];
-    let mut weight = 1;
-    while weight < 16 {
-        let mut i = 0;
-        while i < 256 {
-            let mut product = 0;
-            let mut a = i as u8;
-            let mut b = weight;
-            while b != 0 {
-                if b & 1 != 0 {
-                    product ^= a;
-                }
-                a = if a & 128 != 0 {
-                    (a << 1) ^ 0x1d
-                } else {
-                    a << 1
-                };
-                b >>= 1;
-            }
-            if inverse {
-                rows[weight][product as usize] = i as u8;
-            } else {
-                rows[weight][i] = product;
-            }
-            i += 1;
+// The overlapping decoder also needs factors beyond the local 4+2
+// weights. Build one read-only product table in the same field (0x11d).
+const fn products() -> [[u8; 256]; 256] {
+    let mut rows = [[0; 256]; 256];
+    let mut x = 1;
+    while x < 256 {
+        let mut y = 0;
+        while y < 256 {
+            let half = rows[x / 2][y];
+            let double = (half << 1) ^ if half & 128 != 0 { 0x1d } else { 0 };
+            rows[x][y] = double ^ if x & 1 != 0 { y as u8 } else { 0 };
+            y += 1;
         }
-        weight += 1;
+        x += 1;
     }
     rows
 }
-static MUL: [[u8; 256]; 16] = tables(false);
-static DIV: [[u8; 256]; 16] = tables(true);
+pub(super) static MUL: [[u8; 256]; 256] = products();
+
+pub(super) static INV: [u8; 256] = {
+    let mut inv = [0; 256];
+    let mut x = 1;
+    while x < 256 {
+        let mut y = 1;
+        while MUL[x][y] != 1 {
+            y += 1;
+        }
+        inv[x] = y as u8;
+        x += 1;
+    }
+    inv
+};
 
 #[cfg(not(target_os = "android"))]
 pub(super) fn accumulate([p, q]: &mut [Block; 2], slot: usize, pcm: &Block) {
@@ -96,7 +93,7 @@ pub(crate) fn recover(
             }
         }
     }
-    let scale = &DIV[(1 << slot) ^ factor];
+    let scale = &MUL[INV[(1 << slot) ^ factor] as usize];
     for x in &mut out {
         *x = scale[*x as usize];
     }
