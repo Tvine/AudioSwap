@@ -224,6 +224,7 @@ impl Adaptive {
 #[cfg(any(test, target_os = "android"))]
 pub(crate) struct OutputTuner {
     bursts: i32,
+    blocked: Option<(i32, Instant)>,
     last_fault: Option<Instant>,
     stable: Instant,
 }
@@ -233,28 +234,50 @@ impl OutputTuner {
     pub fn new(now: Instant) -> Self {
         Self {
             bursts: 2,
+            blocked: None,
             last_fault: None,
             stable: now,
         }
     }
 
-    pub fn sample(&mut self, now: Instant, faults: u32) -> Option<i32> {
-        let old = self.bursts;
-        if faults > 0 {
-            self.stable = now;
-            if faults >= 2
-                || self
-                    .last_fault
-                    .is_some_and(|t| now.duration_since(t) <= 5 * SECOND)
-            {
-                self.bursts = (old + 1).min(4);
-            }
-            self.last_fault = Some(now);
-        } else if now.duration_since(self.stable) >= 30 * SECOND {
-            self.bursts = (old - 1).max(2);
-            self.stable = now;
+    // AAudio can round or clamp a request, especially on Bluetooth.
+    // Keep the last confirmed value when the device reports an error.
+    pub fn observe(&mut self, burst: i32, frames: i32) {
+        if burst > 0 && frames > 0 {
+            self.bursts = (frames as u32).div_ceil(burst as u32).clamp(2, 4) as i32;
         }
-        (self.bursts != old).then_some(self.bursts)
+    }
+
+    pub fn applied(&mut self, now: Instant, burst: i32, requested: i32, frames: i32) {
+        self.observe(burst, frames);
+        self.blocked =
+            (frames != burst.saturating_mul(requested)).then_some((requested, now + 5 * SECOND));
+    }
+
+    pub fn sample(&mut self, now: Instant, faults: u32) -> Option<i32> {
+        let desired = if faults > 0 {
+            self.stable = now;
+            let repeated = self
+                .last_fault
+                .replace(now)
+                .is_some_and(|t| now.duration_since(t) <= 5 * SECOND);
+            if !repeated && faults < 2 {
+                return None;
+            }
+            (self.bursts + 1).min(4)
+        } else if now.duration_since(self.stable) >= 30 * SECOND {
+            self.stable = now;
+            (self.bursts - 1).max(2)
+        } else {
+            return None;
+        };
+        if self
+            .blocked
+            .is_some_and(|(size, until)| size == desired && now < until)
+        {
+            return None;
+        }
+        (self.bursts != desired).then_some(desired)
     }
 }
 
@@ -264,11 +287,15 @@ fn output_recovers_gradually() {
     let mut tuner = OutputTuner::new(now);
     assert_eq!(tuner.sample(now, 1), None);
     assert_eq!(tuner.sample(now + SECOND, 1), Some(3));
+    tuner.applied(now + SECOND, 192, 3, 3 * 192);
     assert_eq!(tuner.sample(now + 2 * SECOND, 1), Some(4));
+    tuner.applied(now + 2 * SECOND, 192, 4, 4 * 192);
     assert_eq!(tuner.sample(now + 3 * SECOND, 7), None);
     assert_eq!(tuner.sample(now + 32 * SECOND, 0), None);
     assert_eq!(tuner.sample(now + 33 * SECOND, 0), Some(3));
+    tuner.applied(now + 33 * SECOND, 192, 3, 3 * 192);
     assert_eq!(tuner.sample(now + 63 * SECOND, 0), Some(2));
+    tuner.applied(now + 63 * SECOND, 192, 2, 2 * 192);
     assert_eq!(tuner.sample(now + 93 * SECOND, 0), None);
 }
 
@@ -365,4 +392,22 @@ fn spare_time_tracks_retry_rtt_once_and_expires_with_the_gap() {
         ctl.allow_retry(at, 60);
         assert_eq!(ctl.target, expected);
     }
+}
+
+#[test]
+fn output_uses_actual_capacity_and_backs_off_on_rejected_resizes() {
+    let now = Instant::now();
+    let mut tuner = OutputTuner::new(now);
+    tuner.applied(now, 192, 2, 576);
+    assert_eq!(tuner.sample(now, 2), Some(4));
+    tuner.applied(now, 192, 4, 576);
+    assert_eq!(tuner.sample(now + SECOND, 2), None);
+    assert_eq!(tuner.sample(now + 5 * SECOND, 2), Some(4));
+    tuner.applied(now + 5 * SECOND, 192, 4, -899);
+    assert_eq!(tuner.bursts, 3);
+    tuner.observe(192, 384);
+    assert_eq!(tuner.sample(now + 6 * SECOND, 2), Some(3));
+    tuner.observe(192, 0);
+    tuner.observe(0, 100);
+    assert_eq!(tuner.bursts, 2);
 }

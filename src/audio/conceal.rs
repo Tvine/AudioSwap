@@ -1,4 +1,4 @@
-//! Conservative interpolation for a single unrecoverable 5 ms packet.
+//! Conservative interpolation for one or two unrecoverable 5 ms packets.
 //! Only the network producer runs this search, after exact repairs expire.
 //! Never postpone a deadline to wait for the following packet.
 mod predict;
@@ -59,6 +59,10 @@ fn consistent(ring: &Ring, w: u32, next: &repair::Block, lag: u32) -> bool {
 
 pub(super) fn fill(ring: &Ring, w: u32, next: &repair::Block) -> Option<repair::Block> {
     periodic(ring, w, next).or_else(|| predict::predict(ring, w, next))
+}
+
+pub(super) fn pair(ring: &Ring, w: u32, next: &repair::Block) -> Option<[repair::Block; 2]> {
+    predict::estimate(ring, w, next)
 }
 
 fn periodic(ring: &Ring, w: u32, next: &repair::Block) -> Option<repair::Block> {
@@ -187,19 +191,19 @@ mod tests {
         for n in 0..10 {
             q.push(n, &packet(n as u32, 400));
         }
-        q.push(12, &packet(12, 400));
+        q.push(13, &packet(13, 400));
         q.tick(r.origin + SECOND);
-        assert_eq!(q.lost, 2);
-        for i in 11 * FRAMES..12 * FRAMES {
+        assert_eq!(q.lost, 3);
+        for i in 11 * FRAMES..13 * FRAMES {
             assert_eq!(r.sample(i), [0., 0.]);
         }
         let mut click = [0; PCM];
         click[PCM - 100..PCM - 96].copy_from_slice(&scale_stereo([0., 18000.], 1.).to_le_bytes());
-        q.push(13, &click);
-        q.push(15, &[0; PCM]);
+        q.push(14, &click);
+        q.push(16, &[0; PCM]);
         q.tick(r.origin + 2 * SECOND);
-        assert_eq!(q.lost, 3);
-        for i in 14 * FRAMES..16 * FRAMES {
+        assert_eq!(q.lost, 4);
+        for i in 15 * FRAMES..17 * FRAMES {
             assert_eq!(r.sample(i), [0., 0.]);
         }
     }

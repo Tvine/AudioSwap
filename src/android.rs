@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn AAudioStream_getXRunCount(stream: Handle) -> i32;
     fn AAudioStream_getDeviceId(stream: Handle) -> i32;
     fn AAudioStream_getFramesPerBurst(stream: Handle) -> i32;
+    fn AAudioStream_getBufferSizeInFrames(stream: Handle) -> i32;
     fn AAudioStream_setBufferSizeInFrames(stream: Handle, frames: i32) -> i32;
     fn AAudioStream_requestStart(stream: Handle) -> i32;
     fn AAudioStream_requestStop(stream: Handle) -> i32;
@@ -99,7 +100,7 @@ impl Stream {
             AAudioStreamBuilder_delete(b);
             ensure!(rc == 0);
             let burst = AAudioStream_getFramesPerBurst(handle);
-            let player = Self {
+            let mut player = Self {
                 handle,
                 callback,
                 burst,
@@ -108,11 +109,21 @@ impl Stream {
                 tuner: adaptive::OutputTuner::new(Instant::now()),
             };
             if burst > 0 {
-                AAudioStream_setBufferSizeInFrames(handle, 2 * burst);
+                player.resize(Instant::now(), 2);
             }
             ensure!(AAudioStream_requestStart(handle) == 0);
             Ok(player)
         }
+    }
+
+    fn resize(&mut self, now: Instant, size: i32) {
+        let actual = unsafe {
+            let result =
+                AAudioStream_setBufferSizeInFrames(self.handle, self.burst.saturating_mul(size));
+            let measured = AAudioStream_getBufferSizeInFrames(self.handle);
+            if measured > 0 { measured } else { result }
+        };
+        self.tuner.applied(now, self.burst, size, actual);
     }
 }
 impl client::Output for Stream {
@@ -136,10 +147,12 @@ impl client::Output for Stream {
                 let delta = count.saturating_sub(self.xruns).max(0) as u32;
                 self.xruns = count;
                 self.callback.ring.xruns.fetch_add(delta, Relaxed);
+                self.tuner
+                    .observe(self.burst, AAudioStream_getBufferSizeInFrames(self.handle));
                 if let Some(size) = self.tuner.sample(now, delta)
                     && self.burst > 0
                 {
-                    AAudioStream_setBufferSizeInFrames(self.handle, self.burst * size);
+                    self.resize(now, size);
                 }
             }
         }

@@ -293,20 +293,56 @@ enum Batch {
 }
 
 impl Batch {
-    fn deliver(self, session: &Session, queue: &mut Queue, ring: &Ring) {
+    // At cutover the final UDP packets can outrun the first TLS record.
+    // Keep the receiver's single cursor. Only a fresh authenticated PCM
+    // block can complete a handoff, never a repair or a duplicate prefix.
+    fn deliver(self, session: &Session, queue: &mut Queue, ring: &Ring) -> bool {
         let now = Instant::now();
         let ordered = matches!(self, Self::Stream(_));
         let (Self::Repair(mut bytes) | Self::Stream(mut bytes)) = self;
-        for (i, packet) in bytes.as_chunks_mut::<PACKET>().0.iter_mut().enumerate() {
+        let mut started = false;
+        for packet in bytes.as_chunks_mut::<PACKET>().0 {
             if let Some((seq, pcm)) = session.open(packet) {
-                if ordered && i == 0 {
+                if ordered && !started {
+                    if seq < queue.cursor() {
+                        continue;
+                    }
                     queue.resume_at(seq, now);
+                    started = true;
                 } else if !ordered && seq >= queue.cursor() {
                     ring.mark_requested(seq);
                 }
                 queue.push_at(seq, pcm, now);
             }
         }
+        started
+    }
+}
+
+// One control worker owns these samples. Keep one unusually slow exchange
+// from eliminating the next useful retry. The upper decile is only a
+// reserve estimate; an individual reply never moves a playout deadline.
+#[derive(Default)]
+struct RetryTimes {
+    times: [u32; 12],
+    index: usize,
+    len: usize,
+}
+
+impl RetryTimes {
+    fn observe(&mut self, ms: u32) -> (u32, u32) {
+        self.times[self.index] = ms.max(1);
+        self.index = (self.index + 1) % self.times.len();
+        self.len = (self.len + 1).min(self.times.len());
+        let mut sorted = self.times;
+        sorted[..self.len].sort_unstable();
+        let typical = sorted[self.len / 2];
+        let tail = sorted[(self.len * 9).div_ceil(10) - 1];
+        // Do not assume the previous route's latency on a sudden slowdown.
+        (
+            ms.max(1).min(typical.saturating_add(2).max(ms / 2)),
+            tail.min(65),
+        )
     }
 }
 
@@ -450,6 +486,7 @@ fn stream<P: Output>(
         // ever performed on the UDP receiver or the audio callback thread.
         let heartbeat = scope.spawn(move || -> Result<()> {
             let mut pending = Request::Wake;
+            let mut timings = RetryTimes::default();
             let mut live_from = None;
             let mut last_audio = Instant::now();
             while app.running() {
@@ -513,7 +550,14 @@ fn stream<P: Output>(
                 // not a network RTT measurement.
                 if wait_from.is_none() {
                     let ms = start.elapsed().as_micros().div_ceil(1000) as u32;
-                    ping.store(ms, Relaxed);
+                    if features.fec == repair::Scheme::Sliding && app.mode.load(Relaxed) == AUTO {
+                        let (trip, tail) = timings.observe(ms);
+                        feedback.retry_tail_ms.store(tail, Relaxed);
+                        ping.store(trip, Relaxed);
+                    } else {
+                        feedback.retry_tail_ms.store(0, Relaxed);
+                        ping.store(ms, Relaxed);
+                    }
                     app.set(|s| s.rtt = ms);
                 }
                 // Keep one request in flight. Back off by the time already
@@ -548,10 +592,18 @@ fn stream<P: Output>(
             let mut udp_failed = udp.set_read_timeout(Some(timeout)).is_err();
             let mut health = Health::new(last);
             let mut reliable = false;
+            let mut draining = None;
             while app.running() && !heartbeat.is_finished() && !owner.is_finished() {
-                if reliable {
+                // Continue draining UDP during the first TLS round trip.
+                // Bound dual reception even if Windows pauses on cutover.
+                if udp_failed || draining.is_some_and(|at: Instant| at.elapsed() >= FAILOVER) {
+                    draining = None;
+                }
+                if reliable && draining.is_none() {
                     match audio_rx.recv_timeout(Duration::from_millis(70)) {
-                        Ok(batch) => batch.deliver(&session, &mut queue, &ring),
+                        Ok(batch) => {
+                            batch.deliver(&session, &mut queue, &ring);
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
                     }
@@ -579,10 +631,11 @@ fn stream<P: Output>(
                         }
                         _ => {}
                     }
-                    if features.push
+                    if (features.push || reliable)
                         && let Ok(batch) = audio_rx.try_recv()
+                        && batch.deliver(&session, &mut queue, &ring)
                     {
-                        batch.deliver(&session, &mut queue, &ring);
+                        draining = None;
                     }
                 }
                 let now = Instant::now();
@@ -600,6 +653,7 @@ fn stream<P: Output>(
                         // Latch until this session ends. Probing a broken UDP
                         // path periodically would reintroduce the stutter.
                         reliable = true;
+                        draining = (!udp_failed).then_some(now);
                         switch.store(queue.cursor(), Release);
                         let _ = wake.try_send(Request::Wake);
                     } else if health.should_probe(now, features.push, queue.frontier()) {
@@ -616,8 +670,8 @@ fn stream<P: Output>(
                 if retry_enabled && !reliable && queue.waiting() {
                     queue.request_missing(now, rtt.load(Relaxed), &wake);
                 }
-                if !reliable {
-                    let desired = health.timeout(now, features.push, queue.waiting());
+                if !reliable || draining.is_some() {
+                    let desired = health.timeout(now, features.push, queue.waiting() || reliable);
                     if timeout != desired {
                         timeout = desired;
                         udp_failed = udp.set_read_timeout(Some(timeout)).is_err();
@@ -626,7 +680,7 @@ fn stream<P: Output>(
                 if now.duration_since(last) >= Duration::from_millis(50) {
                     app.set(|s| {
                         s.diagnostics = Some(Diagnostics {
-                            reliable,
+                            reliable: reliable && draining.is_none(),
                             ..queue.diagnostics(retry_enabled)
                         });
                         s.received = queue.received;
@@ -854,6 +908,49 @@ mod tests {
                 n == 3
             );
         }
+    }
+
+    #[test]
+    fn handover_keeps_one_cursor_across_udp_and_tls_overlap() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::new(ring.clone());
+        let session = Session::new([2; 36]);
+        let packet = |seq| session.seal(seq, &[seq as u8; PCM]).to_vec();
+        for n in [0, 1, 3] {
+            q.push(n, &[n as u8; PCM]);
+        }
+        let mut bad = packet(2);
+        bad[15] ^= 1;
+        assert!(!Batch::Stream([packet(1), bad].concat()).deliver(&session, &mut q, &ring));
+        assert_eq!(q.cursor(), 2);
+        assert!(!Batch::Repair(packet(2)).deliver(&session, &mut q, &ring));
+        assert_eq!(q.cursor(), 4);
+        q.push(4, &[4; PCM]);
+        assert!(!Batch::Stream([packet(2), packet(3)].concat()).deliver(&session, &mut q, &ring));
+        assert!(
+            Batch::Stream([packet(4), packet(5), packet(6)].concat())
+                .deliver(&session, &mut q, &ring)
+        );
+        assert_eq!((q.cursor(), q.received, q.recovered, q.lost), (7, 6, 1, 0));
+        assert_eq!(ring.queued(), 7 * (PCM as u32 / 4));
+    }
+
+    #[test]
+    fn rtt_tail_resists_one_spike_and_forgets_the_old_route() {
+        let mut times = RetryTimes::default();
+        for _ in 0..12 {
+            assert_eq!(times.observe(4), (4, 4));
+        }
+        assert_eq!(times.observe(18), (9, 4));
+        assert_eq!(times.observe(16), (8, 16));
+        for _ in 0..12 {
+            times.observe(80);
+        }
+        assert_eq!(times.observe(80), (80, 65));
+        for _ in 0..12 {
+            times.observe(5);
+        }
+        assert_eq!(times.observe(5), (5, 5));
     }
 
     #[test]

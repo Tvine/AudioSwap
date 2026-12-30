@@ -444,14 +444,14 @@ fn burst_matrix(
 #[ignore = "120 loss sequences at different FEC phases, callback sizes and retry round trips"]
 fn burst_repair_matrix() {
     let (missed, empty) = burst_matrix(&[3, 8, 14], &[4, 8], &[4, 5, 10, 20, 30], 4, false);
-    // 0.3.7 measured 503 and 39. Allow for cross-platform rounding.
-    assert!(missed < 260 && empty <= 35);
+    // Keep the total below 0.3.9 (193 and 31) with room for rounding.
+    assert!(missed <= 190 && empty <= 23);
 }
 
 #[test]
 #[ignore = "336 clustered losses with variable TLS delays and shifted output callbacks"]
 fn jittered_repair_matrix() {
-    // Same loss rate as above, but 0.3.7 missed 2339 packets with 56 underruns.
+    // Same loss rate as above. 0.3.9 missed 1636 packets with 56 underruns.
     let (missed, empty) = burst_matrix(
         &[4, 9, 13, 18],
         &[3, 5, 6, 8],
@@ -459,7 +459,7 @@ fn jittered_repair_matrix() {
         3,
         true,
     );
-    assert!(missed < 1950 && empty <= 60);
+    assert!(missed <= 1300 && empty <= 47);
 }
 
 #[test]
@@ -515,6 +515,8 @@ fn protection_without_retries() {
     println!("60 trials per scheme, 3600 dropped originals, no retries: (lost, empty) {totals:?}");
     assert!(totals[1].0 * 4 < totals[0].0);
     assert!(totals[1].1 <= totals[0].1);
+    assert!(totals[1].0 <= 247);
+    assert_eq!(totals[1].1, 0);
 }
 
 fn simulate_udp(

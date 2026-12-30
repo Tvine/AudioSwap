@@ -1,6 +1,7 @@
 //! Overlap-add for a short shortage of audio during continuous playback.
 //! The output callback reads only published PCM and never rewinds the cursor.
 mod mixed;
+mod stretch;
 use super::{FRAMES, Ring, match_period, smooth};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -22,6 +23,8 @@ pub(super) struct Bridge {
     start: u32,
     tail: u32,
     inserted: u32,
+    lead: u32,
+    offset: u32,
 }
 
 // Extra time is only safe on a repeating signal. Compare the entire candidate
@@ -60,6 +63,40 @@ impl Bridge {
         self.debt = self.debt.saturating_sub(frames);
     }
 
+    // One proactive insertion per delivery stall, debited against both
+    // existing limits. Do not request a permanent buffer increase for it.
+    pub(super) fn anticipate(&mut self, ring: &Ring, pos: u32, available: u32) -> bool {
+        if self.left != 0 || self.debt != 0 || available < FADE {
+            return false;
+        }
+        let Some((lag, offset, fade)) = stretch::splice(ring, pos, available, FADE, FRAMES) else {
+            return false;
+        };
+        self.lead = lag;
+        self.offset = offset;
+        self.schedule(pos, available, lag, fade, 0, [false; 2]);
+        true
+    }
+
+    fn schedule(
+        &mut self,
+        pos: u32,
+        available: u32,
+        period: u32,
+        overlap: u32,
+        previous: u32,
+        diffuse: [bool; 2],
+    ) {
+        self.diffuse = diffuse;
+        self.overlap = overlap;
+        self.span = period;
+        self.left = period;
+        self.start = pos;
+        self.tail = pos.wrapping_add(available);
+        self.inserted = previous + period;
+        self.debt += period * REPAY;
+    }
+
     pub(super) fn prepare(&mut self, ring: &Ring, pos: u32, available: u32, count: u32) {
         let needed = (count + FADE).saturating_sub(available);
         if self.left > 0 || needed == 0 || available < 2 {
@@ -80,13 +117,14 @@ impl Bridge {
             return;
         }
 
-        let overlap = FADE.min(available - 1);
+        self.offset = 0;
+        let mut overlap = FADE.min(available - 1);
         let seam = pos.wrapping_add(overlap);
         // With small callbacks a second short splice can leave too little
         // budget for one more matching period. If the same tail is still
         // stalled, prefer using what remains (within one fade). As before,
         // fall back to a shorter cycle if the long one does not match.
-        let follow = previous > 0 && count <= FRAMES;
+        let follow = previous > 0 && previous != self.lead && count <= FRAMES;
         let limit = if !follow && needed <= SHORT {
             max.min(SHORT)
         } else {
@@ -100,13 +138,12 @@ impl Bridge {
         let lower = preferred.clamp(FRAMES, limit);
         let mut diffuse = [false; 2];
         let mut period = match_period(ring, seam, lower, limit);
-        if (self.debt > 0 || period > SHORT || needed > SHORT + FADE)
-            && !repeats(ring, seam, period)
-        {
+        let first = self.debt == 0 || self.lead > 0 && previous == self.lead;
+        if (!first || period > SHORT || needed > SHORT + FADE) && !repeats(ring, seam, period) {
             // Keep the original short crossfade for a first, non-periodic
             // shortage within the 2 ms fade margin. Try the strict match
             // first, then check for a changing tone with steady background.
-            if self.debt == 0 && needed <= SHORT + FADE {
+            if first && needed <= SHORT + FADE {
                 period = SHORT;
             } else {
                 if lower > FRAMES {
@@ -117,11 +154,18 @@ impl Bridge {
                     if overlap < 48 {
                         return;
                     }
-                    let Some(fit) = mixed::find(ring, seam, lower, limit) else {
+                    if let Some(fit) = mixed::find(ring, seam, lower, limit) {
+                        period = fit.period;
+                        diffuse = fit.diffuse;
+                    } else if let Some((lag, offset, fade)) =
+                        stretch::splice(ring, pos, available, needed.max(FRAMES), max)
+                    {
+                        period = lag;
+                        overlap = fade;
+                        self.offset = offset;
+                    } else {
                         return;
-                    };
-                    period = fit.period;
-                    diffuse = fit.diffuse;
+                    }
                 }
             }
         }
@@ -130,14 +174,8 @@ impl Bridge {
         if (0..2).any(|c| past[c] > (3. * near[c]).max(64.)) {
             return;
         }
-        self.diffuse = diffuse;
-        self.overlap = overlap;
-        self.span = period;
-        self.left = period;
-        self.start = pos;
-        self.tail = tail;
-        self.inserted = previous + period;
-        self.debt += period * REPAY;
+        self.lead = 0;
+        self.schedule(pos, available, period, overlap, previous, diffuse);
         ring.thin.store(true, Relaxed);
     }
 
@@ -146,10 +184,13 @@ impl Bridge {
         let before = pos.wrapping_sub(self.left);
         let mut sample = ring.interpolate(before, fraction, end);
         self.left -= 1;
-        if k < self.overlap {
+        if k < self.offset + self.overlap {
             let at = pos.wrapping_add(k);
             let current = ring.interpolate(at, fraction, end);
-            let t = smooth((k + 1) as f32 / self.overlap as f32);
+            if k < self.offset {
+                return current;
+            }
+            let t = smooth((k - self.offset + 1) as f32 / self.overlap as f32);
             for j in 0..2 {
                 sample[j] = current[j] + (sample[j] - current[j]) * t;
                 // Uncorrelated background loses energy with a linear mix.
@@ -177,6 +218,73 @@ mod tests {
             ring.samples[(i as u32 % SIZE) as usize].store(scale_stereo(frame(i), 1.), Relaxed);
         }
         ring
+    }
+
+    #[test]
+    fn short_stereo_stretch_preserves_period_and_never_uses_an_onset() {
+        // A voiced, multi-harmonic test signal with opposite channel polarity.
+        let voiced = |i: i32| {
+            let phase = i.rem_euclid(216) as f32 * std::f32::consts::TAU / 216.;
+            let x = phase.sin() * 11000. + (3. * phase).sin() * 3400. + (7. * phase).cos() * 2600.;
+            [x, -x * 0.125]
+        };
+        let ring = signal(voiced);
+        let mut b = Bridge::default();
+        assert!(b.anticipate(&ring, 0, 560));
+        assert_eq!(b.span, 216);
+        for i in 0..b.span {
+            assert_eq!(b.sample(&ring, 0, 0., 560), ring.sample(i));
+        }
+        assert!(!b.anticipate(&ring, 240, 320));
+        assert!(!ring.thin.load(Relaxed));
+        b.advance(216 * REPAY);
+        for side in 0..2 {
+            let percussive = signal(|i| {
+                let mut frame = voiced(i);
+                if i == -20 {
+                    frame[side] = 32000.;
+                }
+                frame
+            });
+            assert!(!b.anticipate(&percussive, 0, 560));
+        }
+        assert!(!b.anticipate(&signal(|_| [0.; 2]), 0, 560));
+        assert!(!b.anticipate(&signal(tone_and_noise), 0, 560));
+    }
+
+    #[test]
+    fn anticipate_only_when_auto_will_run_low_and_delivery_is_late() {
+        use crate::{AUTO, audio::Renderer};
+        use std::time::Duration;
+        for (mode, age, available, inserted) in [
+            (AUTO, 10, 480, false),
+            (AUTO, 18, 480, true),
+            (AUTO, 18, 1440, false),
+            (1, 18, 480, false),
+        ] {
+            let ring = signal(|i| {
+                let phase = i.rem_euclid(120) as f32 * std::f32::consts::TAU / 120.;
+                [phase.sin() * 10000., phase.cos() * 3000.]
+            });
+            ring.app.mode.store(mode, Relaxed);
+            ring.write.store(available, Relaxed);
+            let mut renderer = Renderer {
+                playing: true,
+                stable: 12000,
+                last_mode: mode,
+                ..Default::default()
+            };
+            renderer.render_at(
+                &ring,
+                &mut [0; 480],
+                ring.origin + Duration::from_millis(age),
+            );
+            let span = renderer.bridge.span;
+            assert_eq!(span, if inserted { 240 } else { 0 });
+            assert!(span <= FRAMES);
+            assert_eq!(renderer.bridge.left, 0);
+            assert!(!ring.thin.load(Relaxed));
+        }
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub struct Ring {
     // Output already scheduled across the callback boundary. The source
     // cursor stays pinned until these extra frames have been played.
     bridge_left: AtomicU32,
+    // Observed upper control round trip, never includes a parked probe.
+    pub(crate) retry_tail_ms: AtomicU32,
     underruns: AtomicU32,
     thin: AtomicBool,
     pub xruns: AtomicU32,
@@ -63,6 +65,7 @@ impl Ring {
             rendered_us: 0.into(),
             burst: FRAMES.into(),
             bridge_left: 0.into(),
+            retry_tail_ms: 0.into(),
             underruns: 0.into(),
             thin: false.into(),
             xruns: 0.into(),
@@ -176,6 +179,7 @@ pub struct Queue {
     gaps: [Option<Gap>; HISTORY],
     fade_in: bool,
     clean_blocks: u8,
+    pending_prediction: Option<(u64, repair::Block)>,
     requested: [Option<u64>; HISTORY],
     adaptive: Adaptive,
     last_underruns: u32,
@@ -214,6 +218,7 @@ impl Queue {
             gaps: [None; HISTORY],
             fade_in: false,
             clean_blocks: 0,
+            pending_prediction: None,
             requested: [None; HISTORY],
             adaptive: Adaptive::new(Instant::now()),
             last_underruns: 0,
@@ -306,14 +311,33 @@ impl Queue {
         if w.wrapping_sub(r.read.load(Acquire)) > CAPACITY - FRAMES && !r.priming.load(Acquire) {
             self.overflows += 1;
             self.fade_in = true;
+            self.pending_prediction = None;
             return;
         }
-        let prediction =
-            if pcm.is_none() && !self.fade_in && self.clean_blocks >= conceal::HISTORY_BLOCKS {
-                Self::lookup(&self.data, self.next).and_then(|next| conceal::fill(r, w, next))
-            } else {
-                None
-            };
+        // A late original or an exact FEC repair always wins, including
+        // between the two commits of a predicted 10 ms gap. Synthetic
+        // PCM never enters data[], never counts as recovered.
+        let pending = self.pending_prediction.take();
+        let prediction = if pcm.is_some() || self.fade_in {
+            None
+        } else if let Some((seq, block)) = pending
+            && seq == id
+        {
+            Some(block)
+        } else if self.clean_blocks < conceal::HISTORY_BLOCKS {
+            None
+        } else if let Some(next) = Self::lookup(&self.data, self.next) {
+            conceal::fill(r, w, next)
+        } else if r.app.mode.load(Relaxed) == AUTO
+            && let Some(next) = Self::lookup(&self.data, self.next + 1)
+            && self.recover(self.next).is_none()
+            && let Some([first, second]) = conceal::pair(r, w, next)
+        {
+            self.pending_prediction = Some((self.next, second));
+            Some(first)
+        } else {
+            None
+        };
         self.clean_blocks = if pcm.is_some() && !self.fade_in {
             self.clean_blocks.saturating_add(1)
         } else {
@@ -401,7 +425,15 @@ impl Queue {
             return true;
         }
         let callback = Duration::from_micros(u64::from(r.burst.load(Relaxed)) * 1000 / 48);
-        r.playing.load(Acquire) && r.remaining(now, 0) <= callback
+        // A later interleaved row can still arrive before the first
+        // short callback. Keep the hole until the dispatch guard, but
+        // release enough PCM now if that callback is already imminent.
+        let guard = if self.fec == repair::Scheme::Sliding {
+            Duration::from_millis(2)
+        } else {
+            callback
+        };
+        r.playing.load(Acquire) && r.remaining(now, 0) <= guard
     }
 
     fn drain(&mut self, expire: bool, now: Instant) {
@@ -450,6 +482,7 @@ impl Queue {
             self.next = first;
             self.end = first;
             self.fade_in = true;
+            self.pending_prediction = None;
             self.adaptive.interrupt();
         }
         self.drain(false, now);
@@ -481,6 +514,7 @@ impl Queue {
         self.next = self.end;
         self.gaps.fill(None);
         self.fade_in = true;
+        self.pending_prediction = None;
         self.adaptive = Adaptive::new(Instant::now());
     }
 
@@ -501,20 +535,39 @@ impl Queue {
         r.auto_ms.store(self.adaptive.target, Relaxed);
         // Release a gap before the renderer runs out of material. Even when
         // playback is paused, release the tail after a bounded wait.
-        if let Some(gap) = self.gap(self.next) {
-            let low = r.playing.load(Acquire) && r.remaining(now, 0) <= Duration::from_millis(2);
+        let sliding = self.fec == repair::Scheme::Sliding && r.app.mode.load(Relaxed) == AUTO;
+        while let Some(gap) = self.gap(self.next) {
+            let cursor = self.next;
+            let r = &self.ring;
+            let in_flight =
+                sliding && r.sent[self.next as usize % HISTORY].load(Acquire) == self.next;
+            let guard = Duration::from_millis(if in_flight { 1 } else { 2 });
+            let low = r.playing.load(Acquire) && r.remaining(now, 0) <= guard;
             if low && now.saturating_duration_since(gap.seen) >= Duration::from_millis(1) {
                 self.commit(None, false, now);
             }
-            // Expiry applies only to frames whose own deadline was reached.
+            // One callback may need several blocks at the same deadline.
+            // Re-evaluate the playable reserve after each exact repair.
             self.drain(false, now);
+            if !low || !sliding || self.next == cursor {
+                break;
+            }
         }
     }
 
     pub(crate) fn retries(&mut self, now: Instant, rtt: u32) -> RetryBatch {
         let r = &self.ring;
         let auto = r.app.mode.load(Relaxed) == AUTO;
-        let fresh = auto && self.adaptive.allow_retry(now, rtt);
+        // The target has to cover the response plus the part of a callback
+        // already submitted to AAudio. Use this extra margin only to size
+        // the next reserve; urgent retries still use the current RTT.
+        let tail = r.retry_tail_ms.load(Relaxed).max(rtt);
+        let margin = if self.fec == repair::Scheme::Sliding && r.playing.load(Acquire) {
+            (r.burst.load(Relaxed) / 96).min(15)
+        } else {
+            0
+        };
+        let fresh = auto && self.adaptive.allow_retry(now, tail.saturating_add(margin));
         let burst = auto && self.fec.dual() && self.end - self.next >= 4;
         let mut batch = Vec::new();
         let trip = Duration::from_millis(u64::from(rtt.max(1)));
@@ -541,7 +594,7 @@ impl Queue {
             } else if burst && now + cost < gap.deadline && now + trip <= deadline {
                 // A zero-queue TLS dispatch might still make the callback.
                 // Give the worker at most 1 ms to start. Never postpone the
-                // renderer or the ordinary 2 ms low-water release in tick().
+                // renderer or the low-water release in tick().
                 now + Duration::from_millis(1)
             } else {
                 continue;
@@ -621,6 +674,7 @@ impl Queue {
             self.next = last;
             self.end = last;
             self.fade_in = true;
+            self.pending_prediction = None;
         }
         if !parity {
             // A bridge can also mark the end of a movie or a user pause.
@@ -702,6 +756,8 @@ pub struct Renderer {
     last_mode: u8,
     empty_frames: Option<u32>,
     quick_refill: bool,
+    early_frames: u32,
+    last_callback: Option<u32>,
 }
 impl Renderer {
     pub fn render(&mut self, ring: &Ring, out: &mut [i16]) {
@@ -823,9 +879,28 @@ impl Renderer {
         };
         self.bridge.advance(count);
         let mut check_tail = false;
+        // Predict how far the queue will drain before the next callback.
+        // Include early calls, but never let a single scheduler anomaly add
+        // more than a packet. Two normal 5 ms packets share a WASAPI batch.
+        let stamp = ring.micros(now);
+        if let Some(last) = self.last_callback.replace(stamp) {
+            let interval = u64::from(stamp.wrapping_sub(last)) * 48 / 1000;
+            let early = u64::from(count)
+                .saturating_sub(interval)
+                .min(u64::from(FRAMES));
+            self.early_frames = (self.early_frames * 7 / 8).max(early as u32);
+        }
         if mode == AUTO && self.playing && self.stable >= 4800 && blend == 0 {
             let available = w.wrapping_sub(r);
             if self.bridge.left == 0 {
+                let after = available.saturating_sub(count);
+                if age >= 12_000
+                    && after >= bridge::FADE
+                    && after < count.max(2 * FRAMES) + bridge::FADE + self.early_frames
+                    && ring.app.audible.load(Acquire)
+                {
+                    self.bridge.anticipate(ring, r, available);
+                }
                 self.bridge.prepare(ring, r, available, count);
             } else {
                 // A bridge from the last callback may cover only the first
@@ -1183,6 +1258,43 @@ mod tests {
         assert_eq!(ring.target.load(Relaxed), 35);
         assert_eq!(q.diagnostics(true).underruns, 0);
         assert_eq!(out, [0; 480]);
+    }
+
+    #[test]
+    fn in_flight_repair_gets_until_the_guard_then_fills_a_whole_callback() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        let ms = Duration::from_millis(1);
+        let t = ring.origin;
+        ring.playing.store(true, Release);
+        ring.burst.store(16 * 48, Relaxed);
+        q.push_at(4, &[4; PCM], t);
+        ring.mark_requested(0);
+        q.tick(t + 14 * ms);
+        assert_eq!((q.lost, q.cursor()), (0, 0));
+        q.tick(t + 15 * ms);
+        assert_eq!((q.lost, q.cursor()), (4, 5));
+        assert!(ring.queued() >= 16 * 48);
+    }
+
+    #[test]
+    fn rtt_reserve_is_for_the_next_burst_only_and_output_xruns_are_local() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        let t = ring.origin;
+        let ms = Duration::from_millis(1);
+        q.push_at(0, &[1; PCM], t);
+        ring.xruns.store(10, Relaxed);
+        q.tick(t + 5 * ms);
+        assert_eq!((q.lost, q.adaptive.target), (0, 35));
+        q.push_at(4, &[4; PCM], t + 20 * ms);
+        let deadline = q.gap(1).unwrap().deadline;
+        ring.retry_tail_ms.store(25, Relaxed);
+        let retries = q.retries(t + 20 * ms, 4);
+        assert_eq!(retries[0].0, 1);
+        assert_eq!(retries[0].1, deadline - 6 * ms);
+        assert_eq!(q.adaptive.target, 50);
+        assert_eq!(q.gap(1).unwrap().deadline, deadline);
     }
 
     #[test]

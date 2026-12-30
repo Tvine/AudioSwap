@@ -1,4 +1,4 @@
-//! Last resort for an isolated 5 ms hole with no common stereo period.
+//! Last resort for a 5–10 ms hole with no common stereo period.
 //! The network worker has both neighbours already. Never wait for more PCM
 //! or put a prediction back into the packet cache.
 use super::{FRAMES, PCM, Ring, repair, sample};
@@ -86,11 +86,11 @@ fn agrees(a: &Block, b: &Block) -> bool {
     error <= 0.0025 * power
 }
 
-fn channel(history: &[f64; 4 * N], mut next: Block) -> Option<Block> {
+fn channel<const K: usize>(history: &[f64; 4 * N], mut next: Block) -> Option<[Block; K]> {
     let last: &Block = history[3 * N..].try_into().unwrap();
     let level = energy(last).max(energy(&next));
     if level == 0. {
-        return Some([0.; N]);
+        return Some([[0.; N]; K]);
     }
     if energy(last).min(energy(&next)) < 64. * 64. * N as f64 {
         return None;
@@ -102,41 +102,64 @@ fn channel(history: &[f64; 4 * N], mut next: Block) -> Option<Block> {
     if !agrees(last, &extend(&taps, before)?) {
         return None;
     }
-    let mut forward = extend(&taps, last)?;
-    if !agrees(&next, &extend(&taps, &forward)?) || energy(&forward) > 2. * level {
+    let mut forward = [[0.; N]; K];
+    let mut prev = *last;
+    for block in &mut forward {
+        *block = extend(&taps, &prev)?;
+        if energy(block) > 2. * level {
+            return None;
+        }
+        prev = *block;
+    }
+    if !agrees(&next, &extend(&taps, &prev)?) {
         return None;
     }
+    // Predict independently from the far side. Require agreement in
+    // every block, then blend across the entire gap, not each packet.
     next.reverse();
-    let mut backward = extend(&taps, &next)?;
-    backward.reverse();
-    if !agrees(&forward, &backward) {
-        return None;
-    }
-    for (i, y) in forward.iter_mut().enumerate() {
-        let t = smooth(i as f32 / (N - 1) as f32);
-        *y += f64::from(t) * (backward[i] - *y);
+    for (index, block) in forward.iter_mut().enumerate().rev() {
+        next = extend(&taps, &next)?;
+        let mut backward = next;
+        backward.reverse();
+        if !agrees(block, &backward) {
+            return None;
+        }
+        for (i, y) in block.iter_mut().enumerate() {
+            let t = smooth((index * N + i) as f32 / (K * N - 1) as f32);
+            *y += f64::from(t) * (backward[i] - *y);
+        }
     }
     Some(forward)
 }
 
 pub(super) fn predict(ring: &Ring, w: u32, next: &repair::Block) -> Option<repair::Block> {
+    Some(estimate::<1>(ring, w, next)?[0])
+}
+
+pub(super) fn estimate<const K: usize>(
+    ring: &Ring,
+    w: u32,
+    next: &repair::Block,
+) -> Option<[repair::Block; K]> {
     let estimate = |ch| {
         let history = std::array::from_fn(|i| {
             let at = w.wrapping_sub(4 * FRAMES - i as u32);
             f64::from(ring.sample(at)[ch])
         });
-        channel(
+        channel::<K>(
             &history,
             std::array::from_fn(|i| f64::from(sample(next, i as u32)[ch])),
         )
     };
     let channels = [estimate(0)?, estimate(1)?];
-    if channels.iter().all(|x| energy(x) == 0.) {
+    if channels.iter().flatten().all(|x| energy(x) == 0.) {
         return None;
     }
-    let mut out = [0; PCM];
-    for (i, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        *dst = (channels[i % 2][i / 2].round() as i16).to_le_bytes();
+    let mut out = [[0; PCM]; K];
+    for (index, block) in out.iter_mut().enumerate() {
+        for (i, dst) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *dst = (channels[i % 2][index][i / 2].round() as i16).to_le_bytes();
+        }
     }
     Some(out)
 }
@@ -191,6 +214,48 @@ mod tests {
             }
             println!("stereo prediction {hz:?}, peak error {peak} LSB");
             assert!(peak < 35., "peak error {peak} at {hz:?}");
+        }
+    }
+
+    #[test]
+    fn two_missing_packets_use_both_neighbours_but_never_count_as_recovered() {
+        let hz = [[165., 330.], [389., 941.]];
+        for late in [false, true] {
+            let ring = Ring::new(App::new(PathBuf::new()));
+            let mut queue = Queue::with_fec(ring.clone(), true);
+            for n in 0..8 {
+                queue.push_at(n, &signal(n as u32, hz), ring.origin);
+            }
+            let mut changed = signal(10, hz);
+            changed[482..484].copy_from_slice(&i16::MIN.to_le_bytes());
+            assert!(super::super::pair(&ring, 8 * FRAMES, &changed).is_none());
+            queue.push_at(10, &signal(10, hz), ring.origin);
+            queue.commit(None, false, ring.origin);
+            assert!(queue.pending_prediction.is_some());
+            let exact = [77; PCM];
+            if late {
+                queue.push_at(9, &exact, ring.origin);
+            }
+            queue.tick(ring.origin + SECOND);
+            assert!(queue.pending_prediction.is_none());
+            assert!(Queue::lookup(&queue.data, 8).is_none());
+            assert_eq!(Queue::lookup(&queue.data, 9), late.then_some(&exact));
+            assert_eq!(queue.lost, if late { 1 } else { 2 });
+            assert_eq!((queue.cursor(), queue.recovered), (11, 0));
+            for n in 8..=10 {
+                let real = n == 10 || (n == 9 && late);
+                let reference = if n == 9 && late { exact } else { signal(n, hz) };
+                for i in 0..FRAMES {
+                    let actual = ring.sample(n * FRAMES + i);
+                    for (x, y) in actual.into_iter().zip(sample(&reference, i)) {
+                        if real {
+                            assert_eq!(x, y);
+                        } else {
+                            assert!((x - y).abs() < 60., "{x} vs {y}");
+                        }
+                    }
+                }
+            }
         }
     }
 
