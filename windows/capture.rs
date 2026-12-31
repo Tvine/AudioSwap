@@ -1,6 +1,7 @@
 use super::packetizer::{Packetizer, idle_timeout};
 use audioswap::server::Sender;
 use std::{
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +52,36 @@ pub fn run(mut sender: Sender) {
     deinitialize();
 }
 
+// A COM query for the default device may block behind driver or audio
+// service work. Keep it off the capture thread. Each watcher owns its own
+// COM apartment. Dropping the stop sender wakes it even on an early error.
+fn watch_device(id: String) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (stop, wait) = mpsc::channel();
+    let (notify, switched) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("AudioSwap devices".into())
+        .spawn(move || {
+            if initialize_mta().is_err() {
+                return;
+            }
+            if let Ok(devices) = DeviceEnumerator::new() {
+                while let Err(RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(Duration::from_millis(800))
+                {
+                    let current = devices
+                        .get_default_device_for_role(&Direction::Render, &Role::Multimedia)
+                        .and_then(|d| d.get_id());
+                    if current.is_ok_and(|value| value != id) {
+                        let _ = notify.send(());
+                        break;
+                    }
+                }
+            }
+            deinitialize();
+        });
+    (stop, switched)
+}
+
 fn record(sender: &mut Sender, packets: &mut Packetizer) -> anyhow::Result<()> {
     let enumerator = DeviceEnumerator::new()?;
     let endpoint = || enumerator.get_default_device_for_role(&Direction::Render, &Role::Multimedia);
@@ -76,7 +107,7 @@ fn record(sender: &mut Sender, packets: &mut Packetizer) -> anyhow::Result<()> {
     let mut last_input = None;
     client.start_stream()?;
     sender.app.set(|s| s.source = name);
-    let mut last_check = Instant::now();
+    let (_stop_watcher, switched) = watch_device(id);
     while sender.running() {
         let wait = last_input.map_or(80, |last: Instant| {
             idle.saturating_sub(last.elapsed()).as_millis().max(1) as u32
@@ -104,11 +135,8 @@ fn record(sender: &mut Sender, packets: &mut Packetizer) -> anyhow::Result<()> {
             sender.app.set(|s| s.peak = 0);
             last_input = None;
         }
-        if last_check.elapsed() >= Duration::from_millis(800) {
-            if endpoint()?.get_id()? != id {
-                break;
-            }
-            last_check = Instant::now();
+        if switched.try_recv().is_ok() {
+            break;
         }
     }
     client.stop_stream()?;

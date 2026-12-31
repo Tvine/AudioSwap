@@ -2,12 +2,46 @@
 //! this worker owns TLS. The capture thread updates the short history and
 //! wakes us, never waiting on socket I/O or on the phone's control messages.
 use super::*;
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 const KEEPALIVE: Duration = Duration::from_millis(200);
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(4);
-const CREDIT: u64 = MAX_LIVE as u64;
+// A report from Android is an application-level progress notification.
+// A slow return path must not stop a writable TCP stream every 120 ms.
+// Allow up to 480 ms of outstanding audio, without waiting to prefill it.
+// A single message is still limited to MAX_LIVE (120 ms) on the wire.
+const CREDIT: usize = 4 * MAX_LIVE;
+
+// Track actual sent PCM, not the numerical distance between cursors. After
+// trimming stale audio, skipped sequence numbers consume no transport credit.
+struct Flight {
+    sent: VecDeque<u64>,
+}
+
+impl Flight {
+    fn new() -> Self {
+        Self {
+            sent: VecDeque::with_capacity(CREDIT),
+        }
+    }
+
+    fn allowance(&self) -> usize {
+        (CREDIT - self.sent.len()).min(MAX_LIVE)
+    }
+
+    fn record(&mut self, next: u64, count: usize) {
+        debug_assert!(count <= self.allowance());
+        self.sent.extend(next - count as u64..next);
+    }
+
+    fn confirm(&mut self, consumed: u64) {
+        while self.sent.front().is_some_and(|&n| n < consumed) {
+            self.sent.pop_front();
+        }
+    }
+}
 
 // A TCP read can split either the length prefix or the JSON body. Preserve
 // both across WouldBlock; never read more than the current message.
@@ -62,6 +96,7 @@ impl Server {
         let mut inbox = Inbox::new();
         let mut record = Vec::with_capacity(MAX_LIVE * PACKET + 128);
         let mut confirmed = cursor;
+        let mut flight = Flight::new();
         let mut last_feedback = Instant::now();
         let mut last_send = last_feedback;
         let mut ack = true; // acknowledge the initial request for live audio
@@ -72,6 +107,7 @@ impl Server {
                 };
                 ensure!((confirmed..=cursor).contains(&consumed));
                 confirmed = consumed;
+                flight.confirm(consumed);
                 last_feedback = Instant::now();
                 ack = true;
                 let mode = stat.mode.min(AUTO);
@@ -87,10 +123,10 @@ impl Server {
             if !tls.conn.wants_write() {
                 bytes.clear();
                 let mut next = cursor;
-                if cursor - confirmed < CREDIT {
+                let remaining = flight.allowance();
+                if remaining > 0 {
                     let cache = history.lock().unwrap();
                     ensure!(cursor <= cache.next);
-                    let remaining = (CREDIT - (cursor - confirmed)) as usize;
                     next = cache.live(cursor, Instant::now(), &mut bytes, remaining);
                 }
                 if ack || !bytes.is_empty() || last_send.elapsed() >= KEEPALIVE {
@@ -101,6 +137,7 @@ impl Server {
                     // Only queue a new frame when rustls's previous buffer is
                     // empty. A partial socket write stays in rustls until flush.
                     tls.conn.writer().write_all(&record)?;
+                    flight.record(next, usize::from(count));
                     cursor = next;
                     ack = false;
                     last_send = Instant::now();
@@ -112,7 +149,7 @@ impl Server {
                     other => other?,
                 }
             }
-            let delay = if tls.conn.wants_write() || cursor - confirmed >= CREDIT {
+            let delay = if tls.conn.wants_write() || flight.allowance() == 0 {
                 Duration::from_millis(2)
             } else if cursor == confirmed {
                 Duration::from_millis(20)
@@ -134,6 +171,42 @@ impl Server {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn throttled_feedback_does_not_gate_audio_or_enlarge_wire_batches() {
+        let mut flight = Flight::new();
+        // 35 ms before reporting, 260 ms reverse delay, plus a 20 ms RTT.
+        for n in 0..64 {
+            assert_eq!(flight.allowance(), MAX_LIVE);
+            flight.record(n + 1, 1);
+        }
+        flight.confirm(7);
+        flight.confirm(63);
+        assert_eq!(flight.sent.len(), 1);
+        for n in 64..64 + CREDIT as u64 - 1 {
+            flight.record(n + 1, 1);
+        }
+        assert_eq!(flight.allowance(), 0);
+        flight.confirm(64);
+        assert_eq!(flight.allowance(), 1);
+        flight.confirm(64 + CREDIT as u64 - 1);
+        assert!(flight.sent.is_empty());
+    }
+
+    #[test]
+    fn skipping_stale_history_never_charges_unsent_pcm() {
+        let mut flight = Flight::new();
+        flight.record(12, 12);
+        flight.record(5000, 8);
+        flight.confirm(10);
+        assert_eq!(flight.sent.len(), 10);
+        assert_eq!(flight.allowance(), MAX_LIVE);
+        flight.confirm(4994);
+        assert_eq!(flight.sent.len(), 6);
+        flight.confirm(5000);
+        flight.record(6000, 0);
+        assert!(flight.sent.is_empty());
+    }
 
     struct Available<'a>(&'a [u8]);
     impl Read for Available<'_> {

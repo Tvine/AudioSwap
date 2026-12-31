@@ -32,6 +32,8 @@ pub struct Ring {
     read: AtomicU32,
     pub target: AtomicU32,
     auto_ms: AtomicU32,
+    tcp: AtomicBool,
+    pub(crate) bluetooth: AtomicBool,
     playing: AtomicBool,
     priming: AtomicBool,
     origin: Instant,
@@ -59,6 +61,8 @@ impl Ring {
             read: 0.into(),
             target: 35.into(),
             auto_ms: 35.into(),
+            tcp: false.into(),
+            bluetooth: false.into(),
             playing: false.into(),
             priming: false.into(),
             origin: Instant::now(),
@@ -97,6 +101,22 @@ impl Ring {
         let v = self.samples[(pos % SIZE) as usize].load(Relaxed);
         [v as i16 as f32, (v >> 16) as i16 as f32]
     }
+    // In a byte stream one late segment holds up all following PCM.
+    // The usual 25 ms minimum on small Android callbacks is too short
+    // for that path. Never impose the TCP reserve on the UDP session.
+    fn floor_ms(&self, burst: u32) -> u32 {
+        let floor = adaptive::floor_ms(burst);
+        if self.bluetooth.load(Relaxed) {
+            // Bluetooth mixers may request several short callbacks back
+            // to back. Leave room for two large blocks and a delivery gap.
+            (15 + 10 * burst.div_ceil(FRAMES)).clamp(50, 65)
+        } else if self.tcp.load(Relaxed) {
+            floor.max(40)
+        } else {
+            floor
+        }
+    }
+
     pub(crate) fn mark_requested(&self, seq: u64) {
         self.sent[seq as usize % HISTORY].store(seq, Release);
     }
@@ -473,6 +493,16 @@ impl Queue {
     // TCP delivers an ordered suffix. If the sender trimmed a long backlog,
     // account for the omitted audio once, without queuing a wall of silence.
     pub(crate) fn resume_at(&mut self, first: u64, now: Instant) {
+        // Only a new authenticated stream packet reaches this point.
+        // Leave the read cursor untouched and grow the reserve smoothly.
+        if !self.ring.tcp.load(Relaxed) {
+            self.ring.tcp.store(true, Relaxed);
+            self.adaptive.target = self
+                .adaptive
+                .target
+                .max(self.ring.floor_ms(self.ring.burst.load(Relaxed)));
+            self.ring.auto_ms.store(self.adaptive.target, Relaxed);
+        }
         if first <= self.next {
             return;
         }
@@ -525,7 +555,10 @@ impl Queue {
     pub(crate) fn tick(&mut self, now: Instant) {
         let r = &self.ring;
         let underruns = r.underruns.load(Relaxed);
-        let floor = adaptive::floor_ms(r.burst.load(Relaxed));
+        let floor = r.floor_ms(r.burst.load(Relaxed));
+        if r.bluetooth.load(Relaxed) {
+            self.adaptive.target = self.adaptive.target.max(floor);
+        }
         if self.last_underruns != underruns {
             r.thin.store(false, Relaxed);
             self.last_underruns = underruns;
@@ -684,7 +717,7 @@ impl Queue {
             self.adaptive.note(n, now);
             if thin && !resumed {
                 self.adaptive
-                    .starved(now, adaptive::floor_ms(self.ring.burst.load(Relaxed)));
+                    .starved(now, self.ring.floor_ms(self.ring.burst.load(Relaxed)));
             }
         }
         // Each hole gets an independent deadline, spaced by 5 ms within a
@@ -801,7 +834,7 @@ impl Renderer {
             };
         }
         let ms = if mode == AUTO {
-            ring.auto_ms.load(Relaxed).max(adaptive::floor_ms(count))
+            ring.auto_ms.load(Relaxed).max(ring.floor_ms(count))
         } else {
             [15, 35, 105][mode as usize] + self.adaptive
         };
@@ -858,11 +891,12 @@ impl Renderer {
         // After an isolated interruption, resume as soon as the normal
         // device reserve is present. Grow the remaining adaptive margin
         // during playback. Repeated interruptions use the full target.
-        let prefill = if self.quick_refill {
-            target.min(adaptive::floor_ms(count) * 48)
-        } else {
-            target
-        };
+        let prefill =
+            if self.quick_refill && !ring.tcp.load(Relaxed) && !ring.bluetooth.load(Relaxed) {
+                target.min(adaptive::floor_ms(count) * 48)
+            } else {
+                target
+            };
         if !self.playing && (w.wrapping_sub(r) >= prefill || elapsed >= prefill) {
             self.quick_refill = false;
             self.prefill_frames = 0;
@@ -1017,6 +1051,34 @@ mod tests {
                 assert_eq!((queue.received, queue.lost, queue.recovered), (14, 0, 2));
                 assert_eq!(actual, expected);
             }
+        }
+    }
+
+    #[test]
+    fn only_tcp_auto_keeps_a_reserve_even_after_a_clean_minute() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::new(ring.clone());
+        let mut renderer = Renderer::default();
+        let start = ring.origin;
+        let mut out = [0; 480];
+        for n in 0..18000 {
+            let at = start + Duration::from_millis(n * 5);
+            if n == 6000 {
+                assert_eq!(ring.target.load(Relaxed), 25);
+                q.resume_at(n, at);
+            }
+            q.push_at(n, &[12; PCM], at);
+            q.tick(at);
+            renderer.render_at(&ring, &mut out, at);
+            if n >= 6000 {
+                assert!((40..=65).contains(&ring.target.load(Relaxed)));
+            }
+        }
+        assert_eq!((q.lost, q.diagnostics(true).underruns), (0, 0));
+        for (mode, ms) in [(0, 15), (1, 35), (2, 105), (AUTO, 40)] {
+            ring.app.mode.store(mode, Relaxed);
+            renderer.render_at(&ring, &mut out, start + 91 * SECOND);
+            assert_eq!(ring.target.load(Relaxed), ms);
         }
     }
 

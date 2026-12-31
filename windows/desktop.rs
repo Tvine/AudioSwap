@@ -760,7 +760,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.4.0"),
+            w!("AudioSwap 0.4.1"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

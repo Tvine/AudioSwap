@@ -16,6 +16,7 @@ internal object Native {
     external fun search(): String
     external fun start(folder: String, peer: String, phone: String): Boolean
     external fun status(mode: Int, gain: Int): String
+    external fun routes(ids: IntArray, mediaBluetooth: Boolean)
     external fun focus(event: Int)
     external fun stop()
 }
@@ -55,6 +56,33 @@ class PlayerService : Service() {
     private var previous = ""
     private var renewAt = 0L
 
+    private val media = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+
+    private fun AudioDeviceInfo.isBluetoothOutput(): Boolean = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_HEARING_AID, AudioDeviceInfo.TYPE_BLE_HEADSET,
+        AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_BLE_BROADCAST -> true
+        else -> false
+    }
+
+    private fun refreshOutputs() {
+        // Match AAudio's real route by ID. The media routing hint is used
+        // only if the driver reports an unspecified device during startup.
+        val ids = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.isBluetoothOutput() }.map { it.id }.toIntArray()
+        val mediaBluetooth = if (Build.VERSION.SDK_INT >= 33) runCatching {
+            audio.getAudioDevicesForAttributes(media).any { it.isBluetoothOutput() }
+        }.getOrDefault(false) else false
+        Native.routes(ids, mediaBluetooth)
+    }
+
+    private val devices = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refreshOutputs()
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refreshOutputs()
+    }
+
     private fun keepAwake() {
         val now = SystemClock.elapsedRealtime()
         if (now >= renewAt) {
@@ -65,9 +93,7 @@ class PlayerService : Service() {
     private fun acquireFocus(): Boolean {
         lateinit var request: AudioFocusRequest
         request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioAttributes(media)
             // Request callbacks instead of Android's automatic volume duck.
             // The live stream can mix with a notification but must yield to calls.
             .setWillPauseWhenDucked(true)
@@ -93,6 +119,7 @@ class PlayerService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onCreate() {
         super.onCreate()
+        audio.registerAudioDeviceCallback(devices, handler)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel("play", "Передача звука", NotificationManager.IMPORTANCE_LOW)
         )
@@ -126,6 +153,7 @@ class PlayerService : Service() {
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AudioSwap:WiFi")
             .apply { setReferenceCounted(false); acquire() }
         releaseFocus()
+        refreshOutputs()
         if (Native.start(noBackupFilesDir.absolutePath, peer, Build.MODEL)) handler.post(poll)
         else stopSelf()
         return START_NOT_STICKY
@@ -162,6 +190,7 @@ class PlayerService : Service() {
     }
 
     override fun onDestroy() {
+        audio.unregisterAudioDeviceCallback(devices)
         handler.removeCallbacksAndMessages(null)
         releaseFocus()
         Native.stop()

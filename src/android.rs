@@ -3,7 +3,7 @@ use super::*;
 use audio::{Renderer, Ring};
 use jni::{
     JNIEnv,
-    objects::{JObject, JString},
+    objects::{JIntArray, JObject, JString},
     sys::{jboolean, jint, jstring},
 };
 use std::{cell::UnsafeCell, ffi::c_void, ptr::null_mut};
@@ -108,11 +108,22 @@ impl Stream {
                 xruns: AAudioStream_getXRunCount(handle).max(0),
                 tuner: adaptive::OutputTuner::new(Instant::now()),
             };
-            if burst > 0 {
-                player.resize(Instant::now(), 2);
-            }
+            player.update_route(Instant::now(), true);
             ensure!(AAudioStream_requestStart(handle) == 0);
             Ok(player)
+        }
+    }
+
+    // Runs only on the stream owner. Never lock, query Android or
+    // change the device buffer in the real-time render callback.
+    fn update_route(&mut self, now: Instant, opening: bool) {
+        let bluetooth = ROUTES.lock().unwrap().bluetooth(self.device);
+        let old = self.callback.ring.bluetooth.swap(bluetooth, Relaxed);
+        if opening || bluetooth != old {
+            let size = self.tuner.route(bluetooth, self.burst);
+            if self.burst > 0 {
+                self.resize(now, size);
+            }
         }
     }
 
@@ -142,6 +153,7 @@ impl client::Output for Stream {
                 }
                 self.device = device;
             }
+            self.update_route(now, false);
             let count = AAudioStream_getXRunCount(self.handle);
             if count >= 0 {
                 let delta = count.saturating_sub(self.xruns).max(0) as u32;
@@ -164,6 +176,32 @@ impl Drop for Stream {
         unsafe {
             AAudioStream_requestStop(self.handle);
             AAudioStream_close(self.handle);
+        }
+    }
+}
+
+static ROUTES: Mutex<adaptive::Routes> = Mutex::new(adaptive::Routes {
+    bluetooth_ids: Vec::new(),
+    media_bluetooth: false,
+});
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tvine_audioswap_Native_routes(
+    env: JNIEnv,
+    _: JObject,
+    ids: JIntArray,
+    media_bluetooth: jboolean,
+) {
+    if let Ok(len) = env.get_array_length(&ids) {
+        let mut bluetooth_ids = vec![0; len as usize];
+        if env
+            .get_int_array_region(&ids, 0, &mut bluetooth_ids)
+            .is_ok()
+        {
+            *ROUTES.lock().unwrap() = adaptive::Routes {
+                bluetooth_ids,
+                media_bluetooth: media_bluetooth != 0,
+            };
         }
     }
 }

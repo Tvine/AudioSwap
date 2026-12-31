@@ -96,3 +96,51 @@ fn stereo_signal_sweep() {
         }
     }
 }
+
+// A Bluetooth mixer may drain several callbacks together. Hold back the
+// incoming audio once per second after the ordinary buffer has settled.
+// Use the actual renderer, including stereo filtering and resampling.
+#[test]
+fn bluetooth_batched_callbacks_and_periodic_stalls() {
+    let data: Vec<_> = (0..6400).map(|i| packet(i, 3)).collect();
+    for (cb, calls) in [(4usize, 5usize), (5, 4), (10, 2), (20, 1), (24, 1), (30, 1)] {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        ring.bluetooth.store(true, Relaxed);
+        let mut queue = Queue::with_fec(ring.clone(), true);
+        let mut render = Renderer::default();
+        let start = ring.origin;
+        let mut n = 0;
+        let mut out = vec![0; cb * 96];
+        let mut silence = 0;
+        for t in (0..31_800).step_by(cb * calls) {
+            loop {
+                let sent = n / 2 * 10;
+                let stall = if sent >= 24000 {
+                    35usize.saturating_sub(sent % 1000)
+                } else {
+                    0
+                };
+                if sent + stall > t {
+                    break;
+                }
+                let now = start + Duration::from_millis((sent + stall) as u64);
+                queue.push_at(n as u64, &data[n], now);
+                queue.tick(now);
+                n += 1;
+            }
+            for _ in 0..calls {
+                render.render_at(&ring, &mut out, start + Duration::from_millis(t as u64));
+                if t > 1000 && out.iter().all(|&x| x == 0) {
+                    silence += 1;
+                }
+            }
+        }
+        let empty = queue.diagnostics(true).underruns;
+        println!(
+            "BT batches={calls}x{cb}ms target={} empty={empty} silent_callbacks={silence}",
+            ring.target.load(Relaxed)
+        );
+        assert_eq!((queue.lost, queue.overflows, empty, silence), (0, 0, 0, 0));
+        assert!((50..=65).contains(&ring.target.load(Relaxed)));
+    }
+}

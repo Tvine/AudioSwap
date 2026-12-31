@@ -224,6 +224,7 @@ impl Adaptive {
 #[cfg(any(test, target_os = "android"))]
 pub(crate) struct OutputTuner {
     bursts: i32,
+    minimum: i32,
     blocked: Option<(i32, Instant)>,
     last_fault: Option<Instant>,
     stable: Instant,
@@ -234,10 +235,24 @@ impl OutputTuner {
     pub fn new(now: Instant) -> Self {
         Self {
             bursts: 2,
+            minimum: 2,
             blocked: None,
             last_fault: None,
             stable: now,
         }
+    }
+
+    // One extra short burst absorbs irregular Bluetooth mixer wakeups.
+    // Avoid adding a whole 20–30 ms burst on devices with large quanta.
+    pub fn route(&mut self, bluetooth: bool, burst: i32) -> i32 {
+        self.minimum = if bluetooth && (1..=480).contains(&burst) {
+            3
+        } else {
+            2
+        };
+        self.blocked = None;
+        self.last_fault = None;
+        self.minimum
     }
 
     // AAudio can round or clamp a request, especially on Bluetooth.
@@ -267,7 +282,7 @@ impl OutputTuner {
             (self.bursts + 1).min(4)
         } else if now.duration_since(self.stable) >= 30 * SECOND {
             self.stable = now;
-            (self.bursts - 1).max(2)
+            (self.bursts - 1).max(self.minimum.min(self.bursts))
         } else {
             return None;
         };
@@ -410,4 +425,47 @@ fn output_uses_actual_capacity_and_backs_off_on_rejected_resizes() {
     tuner.observe(192, 0);
     tuner.observe(0, 100);
     assert_eq!(tuner.bursts, 2);
+}
+
+#[cfg(any(test, target_os = "android"))]
+#[derive(Default)]
+pub(crate) struct Routes {
+    pub bluetooth_ids: Vec<i32>,
+    pub media_bluetooth: bool,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl Routes {
+    pub fn bluetooth(&self, device: i32) -> bool {
+        if device > 0 {
+            self.bluetooth_ids.contains(&device)
+        } else {
+            self.media_bluetooth
+        }
+    }
+}
+
+#[test]
+fn bluetooth_reserve_follows_the_playing_device_and_obeys_clamps() {
+    let now = Instant::now();
+    let mut tuner = OutputTuner::new(now);
+    let mut routes = Routes {
+        bluetooth_ids: vec![8, 11],
+        media_bluetooth: false,
+    };
+    assert!(!routes.bluetooth(0));
+    assert!(routes.bluetooth(8));
+    routes.media_bluetooth = true;
+    assert!(routes.bluetooth(0));
+    assert!(!routes.bluetooth(3));
+    assert_eq!(tuner.route(true, 192), 3);
+    tuner.applied(now, 192, 3, 576);
+    assert_eq!(tuner.sample(now + 30 * SECOND, 0), None);
+    assert_eq!(tuner.sample(now + 31 * SECOND, 2), Some(4));
+    tuner.applied(now + 31 * SECOND, 192, 4, 768);
+    assert_eq!(tuner.sample(now + 61 * SECOND, 0), Some(3));
+    tuner.applied(now + 61 * SECOND, 192, 3, 384);
+    assert_eq!(tuner.sample(now + 91 * SECOND, 0), None);
+    assert_eq!(tuner.route(false, 192), 2);
+    assert_eq!(tuner.route(true, 960), 2);
 }
