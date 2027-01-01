@@ -1060,6 +1060,18 @@ impl Renderer {
             let available = w.wrapping_sub(r);
             if self.bridge.left == 0 {
                 let after = available.saturating_sub(count);
+                // Two missed 10 ms capture periods on a slow return path.
+                // Give an active probe one extra chance before the next
+                // callback forces Queue to commit a missing packet. Ignore
+                // old probes parked on the PC during an intentional pause.
+                let tail = ring.retry_tail_ms.load(Relaxed);
+                if tail >= 20
+                    && (20_000..=(tail as i32 + 16) * 1000).contains(&age)
+                    && ring.probe.load(Acquire) != u64::MAX
+                    && ring.app.audible.load(Acquire)
+                {
+                    self.bridge.cover_probe(ring, r, available, count);
+                }
                 if age >= 12_000
                     && after >= bridge::FADE
                     && after < count.max(2 * FRAMES) + bridge::FADE + self.early_frames

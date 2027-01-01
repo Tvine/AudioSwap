@@ -454,7 +454,19 @@ impl Health {
             && let Some(slack) = queue.probe_slack(now, rtt)
         {
             let age = now.saturating_duration_since(self.progress);
-            self.check = self.check.min((age + slack).max(CHECK_MIN));
+            // With a slow return path the PC can deliver part of a gap
+            // on the first reply and need a second round trip for the tail.
+            // Reserve one 5 ms packet for that handoff, but still let a
+            // normal 10 ms WASAPI batch arrive before sending a probe.
+            let (slack, floor) = if rtt >= 20 && features.fec == repair::Scheme::Sliding {
+                (
+                    slack.saturating_sub(Duration::from_millis(5)),
+                    Duration::from_millis(11),
+                )
+            } else {
+                (slack, CHECK_MIN)
+            };
+            self.check = self.check.min((age + slack).max(floor));
         }
         let from = queue.frontier();
         if self.should_probe(now, features.push, from) {
@@ -924,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_delay_clamps_to_twelve_ms_only_when_reserve_is_tight() {
+    fn probe_delay_leaves_room_for_a_capture_batch_and_a_slow_return() {
         let start = Instant::now();
         let ring = Ring::new(App::new(PathBuf::new()));
         let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
@@ -940,7 +952,7 @@ mod tests {
             fec: repair::Scheme::Sliding,
         };
         let (wake, requests) = std::sync::mpsc::sync_channel(2);
-        for (rtt, expected) in [(4, 16), (19, 14), (25, 12)] {
+        for (rtt, expected) in [(4, 16), (19, 14), (20, 11), (25, 11)] {
             let mut h = Health::new(start);
             h.on_udp(start, 8, 7);
             assert_eq!(
@@ -951,6 +963,23 @@ mod tests {
             assert!(!h.should_probe(at - Duration::from_millis(1), true, 8));
             assert!(h.should_probe(at, true, 8));
         }
+        let older = Features {
+            fec: repair::Scheme::Dual,
+            ..features
+        };
+        assert_eq!(
+            Health::new(start).poll(start, &mut q, older, 25, &wake),
+            CHECK_MIN
+        );
+        for n in 8..14 {
+            q.push_at(n, &[25; PCM], start);
+        }
+        // Even a long round trip does not force an early probe if the
+        // receiver has plenty of material for the next two callbacks.
+        assert_eq!(
+            Health::new(start).poll(start, &mut q, features, 25, &wake),
+            CHECK_EARLY
+        );
         assert!(requests.try_recv().is_err());
     }
 

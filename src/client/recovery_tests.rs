@@ -19,6 +19,18 @@ struct Outcome {
 }
 
 fn trial(block: u64, calls: u64, rtt: u32, phase: u64, bluetooth: bool, outage: u64) -> Outcome {
+    simulate(block, calls, rtt, phase, bluetooth, outage, None)
+}
+
+fn simulate(
+    block: u64,
+    calls: u64,
+    rtt: u32,
+    phase: u64,
+    bluetooth: bool,
+    outage: u64,
+    signal: Option<Signal>,
+) -> Outcome {
     let ring = Ring::new(App::new(PathBuf::new()));
     ring.bluetooth.store(bluetooth, Relaxed);
     ring.retry_tail_ms.store(rtt, Relaxed);
@@ -56,7 +68,12 @@ fn trial(block: u64, calls: u64, rtt: u32, phase: u64, bluetooth: bool, outage: 
     // Allow Auto to reach its low-latency target before the first incident.
     // 40 ms per four seconds, including all parity in each erased interval.
     let first = 12100 + phase * 10;
-    for ms in 0..21100 {
+    let source_frame = |seq: u64| match signal {
+        Some(kind) => kind.frame(seq),
+        None => [28 + (seq % 10) as u8; PCM],
+    };
+    let duration = if signal.is_some() { 12300 } else { 21100 };
+    for ms in 0..duration {
         let now = start + Duration::from_millis(ms);
         let mut udp = false;
         if ms % 10 == 0 {
@@ -64,7 +81,7 @@ fn trial(block: u64, calls: u64, rtt: u32, phase: u64, bluetooth: bool, outage: 
             for _ in 0..2 {
                 let seq = source;
                 source += 1;
-                let frame = [28 + (seq % 10) as u8; PCM];
+                let frame = source_frame(seq);
                 cache.insert(seq, session.seal(seq, &frame), now);
                 let parity = encoder.encode(
                     seq,
@@ -91,7 +108,7 @@ fn trial(block: u64, calls: u64, rtt: u32, phase: u64, bluetooth: bool, outage: 
             if (phase >= 1 && at == 3) || (phase == 2 && (at == 16 || at == 29)) {
                 let seq = (ms - at) / 5 - 1;
                 health.on_udp(now, seq + 1, q.frontier());
-                q.push_at(seq, &[28 + (seq % 10) as u8; PCM], now);
+                q.push_at(seq, &source_frame(seq), now);
                 udp = true;
             }
         }
@@ -194,22 +211,24 @@ fn trial(block: u64, calls: u64, rtt: u32, phase: u64, bluetooth: bool, outage: 
     result
 }
 
+const OUTPUTS: [(u64, u64, bool); 8] = [
+    (4, 1, false),
+    (5, 1, false),
+    (10, 1, false),
+    (4, 5, true),
+    (5, 4, true),
+    (10, 2, true),
+    (20, 1, true),
+    (30, 1, true),
+];
+
 #[test]
 #[ignore = "UDP gaps with active recovery, control round trips and grouped Android callbacks"]
 fn early_recovery_matrix() {
     let mut total = Outcome::default();
     let mut switches = 0;
     let mut runs = 0;
-    for (block, calls, bt) in [
-        (4, 1, false),
-        (5, 1, false),
-        (10, 1, false),
-        (4, 5, true),
-        (5, 4, true),
-        (10, 2, true),
-        (20, 1, true),
-        (30, 1, true),
-    ] {
+    for (block, calls, bt) in OUTPUTS {
         for rtt in [4, 9, 13, 18, 24] {
             for phase in 0..3 {
                 let trial = trial(block, calls, rtt, phase, bt, 40);
@@ -224,22 +243,100 @@ fn early_recovery_matrix() {
         }
     }
     println!("recovery trials={runs} switches={switches} {total:?}");
-    // Matched 0.4.1 simulation: 31 missed, 5 underruns, 10 silent blocks.
+    // The same cases lost 8 packets on 0.4.2, all at a 24 ms round trip.
+    // An overlap itself is never credited as an exact network repair.
     assert_eq!((runs, switches), (120, 0));
-    assert!(total.lost < 31 && total.empty < 5 && total.silent < 10);
+    assert_eq!((total.lost, total.empty, total.silent), (0, 0, 0));
+    assert!(total.probes <= 1099);
 }
 
 #[test]
 fn healthy_playback_needs_no_probes_and_prolonged_loss_switches() {
     for bt in [false, true] {
-        let stable = trial(4, if bt { 5 } else { 1 }, 18, 0, bt, 0);
-        assert!(!stable.switched);
-        assert_eq!(
-            (stable.probes, stable.lost, stable.empty, stable.silent),
-            (0, 0, 0, 0)
-        );
+        for rtt in [18, 24] {
+            let stable = trial(4, if bt { 5 } else { 1 }, rtt, 0, bt, 0);
+            assert!(!stable.switched);
+            assert_eq!(
+                (stable.probes, stable.lost, stable.empty, stable.silent),
+                (0, 0, 0, 0)
+            );
+        }
         let outage = trial(4, if bt { 5 } else { 1 }, 9, 2, bt, 500);
         assert!(outage.switched && outage.probes > 0);
         assert_eq!((outage.lost, outage.empty, outage.silent), (0, 0, 0));
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Signal {
+    Tone,
+    Sweep,
+    Noise,
+    Impulses,
+}
+
+impl Signal {
+    // Deterministic stereo stimuli. The noise and isolated events prevent
+    // a phase-matched splice from succeeding on every delivery gap.
+    fn frame(self, seq: u64) -> [u8; PCM] {
+        let mut frame = [0; PCM];
+        for (i, pair) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let idx = seq * 240 + i as u64;
+            let t = idx as f64 / 48000.;
+            let phase = (t * 137. + 0.7 * (t * 3.).sin()) * std::f64::consts::TAU;
+            let [l, r] = match self {
+                Self::Tone => {
+                    let p = t * std::f64::consts::TAU * 200.;
+                    [(p.sin() * 11000.) as i16, (p.cos() * 1600.) as i16]
+                }
+                Self::Sweep => {
+                    let val = ((phase.sin() * 8500. + (phase * 3.).sin() * 1800.)
+                        * (0.8 + 0.2 * (9. * t).sin())) as i16;
+                    [val, -val / 2]
+                }
+                Self::Noise => {
+                    let a = idx.wrapping_mul(0xda942042e4dd58b5);
+                    let z = a.rotate_left(27) ^ a.wrapping_mul(a);
+                    [(z as i16) / 10, ((z >> 32) as i16) / 10]
+                }
+                Self::Impulses => [
+                    (phase.sin() * 10000.) as i16,
+                    if idx.is_multiple_of(1399) { 28000 } else { 0 },
+                ],
+            };
+            pair[..2].copy_from_slice(&l.to_le_bytes());
+            pair[2..].copy_from_slice(&r.to_le_bytes());
+        }
+        frame
+    }
+}
+
+#[test]
+#[ignore = "96 short outages with stereo stimuli and a 24 ms round trip"]
+fn signal_recovery_matrix() {
+    let mut lost = 0;
+    let mut bluetooth_lost = 0;
+    let mut probes = 0;
+    for kind in [Signal::Tone, Signal::Sweep, Signal::Noise, Signal::Impulses] {
+        let mut missing = 0;
+        for (block, calls, bt) in OUTPUTS {
+            for phase in 0..3 {
+                let t = simulate(block, calls, 24, phase, bt, 40, Some(kind));
+                assert!(!t.switched);
+                assert_eq!((t.empty, t.silent), (0, 0));
+                missing += t.lost;
+                if bt {
+                    bluetooth_lost += t.lost;
+                }
+                probes += t.probes;
+            }
+        }
+        println!("{kind:?} missing={missing}");
+        lost += missing;
+    }
+    println!("signal trials=96 missing={lost} bluetooth={bluetooth_lost} probes={probes}");
+    // 0.4.2 missed 24 packets, including 5 across the 60 Bluetooth cases.
+    assert!(lost <= 11);
+    assert_eq!(bluetooth_lost, 0);
+    assert!(probes <= 192);
 }

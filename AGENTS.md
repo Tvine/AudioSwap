@@ -40,9 +40,21 @@ graphify query "Renderer Bridge render_at" --budget 450
 | Устройство Android | `src/android.rs`, `src/client/output.rs`, `PlayerService.kt` | JNI, AAudio, смена выхода, аудиофокус, повторное открытие |
 | Интерфейс | `windows/desktop.rs`, `MainActivity.kt` | Статус и диагностика. Kotlin находится в `android/app/src/main/java/dev/tvine/audioswap/` |
 
+## Поиск по симптомам
+
+| Что видно в диагностике | С чего начать |
+|---|---|
+| Растут потери до восстановления, остаток равен нулю | `Encoder::encode`, `Queue::recover`, `Batch::deliver_at`. Проверь отдельно, был ли пропуск на выходе |
+| Растут оставшиеся пропуски | `Health::poll`, `Queue::probe_slack`, `Queue::tick`, `Bridge::cover_probe`. Сопоставь время ответа с остатком PCM |
+| Опустошается очередь при нулевых потерях | `Renderer::render_at`, `CallbackGroups::observe`, `Ring::remaining`. Сверь частоту и размеры блоков Bluetooth |
+| Растут сбои вывода Android | `Stream::poll`, `OutputTuner`, `output::play`. Проверь смену устройства, аудиофокус и остановки AAudio |
+| Уже включился TCP | `Health::stalled`, `Health::repeating`, `Flight`, `push::receive_audio`. Счётчики сеанса включают предыдущий участок UDP |
+
+В графе связи `sends_udp`, `sends_repairs` и `sends_tcp` показывают перенос данных между компьютером и телефоном. Связь `feeds_pcm` ведёт от записи в кольцевой буфер к чтению, а `registers` связывает открытие AAudio с обработчиком. Кратчайший путь по общим типам может отличаться от пути звука.
+
 ## Проверки
 
 - Сохраняй PCM 48 кГц, стерео, 16 бит, целевой буфер «Авто» 25–65 мс и системную маршрутизацию. В обработчике AAudio избегай блокировок, выделений памяти и сетевых вызовов.
 - Базовые проверки выполняются через `cargo fmt --check` и `cargo test --locked --release --lib --bin AudioSwap`.
-- Для потерь и Bluetooth начни с `src/client/recovery_tests.rs` и команды `cargo test --locked --release --lib early_recovery_matrix -- --ignored --nocapture`. Для формы сигнала смотри `src/audio/signal_tests.rs`, `src/audio/bridge.rs` и `src/tests/playout.rs`. Остальные сценарии и команды сборки описаны в `README.md`.
+- Для потерь и Bluetooth начни с `src/client/recovery_tests.rs` и команды `cargo test --locked --release --lib recovery_matrix -- --ignored --nocapture`. Для формы сигнала смотри `src/audio/signal_tests.rs`, `src/audio/bridge.rs` и `src/tests/playout.rs`. Остальные сценарии и команды сборки описаны в `README.md`.
 - Версия приложения записана в `Cargo.toml`, `Cargo.lock`, `android/app/build.gradle` и `windows/desktop.rs`. Ключи подписи и локальные данные устройств хранятся вне индекса.

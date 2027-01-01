@@ -34,10 +34,23 @@ CALLS = [
     ("src_client_batch_deliver_at", "src_audio_queue_repaired_ahead", "queue.repaired_ahead("),
     ("src_audio_queue_tick", "src_audio_ring_remaining", "r.remaining(now, 0)"),
     ("src_audio_queue_drain_until", "src_audio_queue_commit", "self.commit("),
+    ("src_audio_renderer_render_at", "src_audio_bridge_bridge_cover_probe", "self.bridge.cover_probe("),
+    ("src_audio_renderer_render_at", "src_audio_bridge_bridge_anticipate", "self.bridge.anticipate("),
     ("src_audio_renderer_render_at", "src_audio_bridge_bridge_prepare", "self.bridge.prepare("),
     ("src_audio_renderer_render_at", "src_audio_callbackgroups_observe", "self.groups.observe("),
     ("src_android_render", "src_audio_renderer_render", "c.renderer.get()).render("),
     (JNI + "start", "src_client_run", "client::run("),
+]
+
+# Connections through the network, shared PCM and native callbacks. These
+# are data-flow edges, not direct function calls.
+FLOWS = [
+    ("src_server_sender_transmit", "src_client_stream", "self.udp.send(&bytes)", "sends_udp"),
+    ("src_server_server_connect", "src_client_stream", "tls.write_all(&record)", "sends_repairs"),
+    ("src_server_push_server_push_audio", "src_client_push_receive_audio",
+     "tls.conn.writer().write_all(&record)", "sends_tcp"),
+    ("src_audio_queue_commit", "src_audio_renderer_render_at", ".store(stamp |", "feeds_pcm"),
+    ("src_android_stream_open", "src_android_render", "AAudioStreamBuilder_setDataCallback(", "registers"),
 ]
 
 # Name communities from their members, never from unstable cluster numbers.
@@ -84,6 +97,7 @@ NAMES = {
     "android_build": "Настройки Gradle",
     "android_settings": "Модули Android",
     "crate:audioswap": "Пакет Cargo",
+    "pkg_audioswap": "Пакет Cargo",
     "src_server_server": "Сопряжение и доверие",
 }
 
@@ -100,10 +114,12 @@ def save(path, data):
 def bridge(graph):
     nodes = {n["id"]: n for n in graph["nodes"]}
     edges = graph["links"]
+    edges[:] = [e for e in edges if e.get("_origin") != "audioswap"]
     seen = {frozenset((e["source"], e["target"])) for e in edges}
-    jni = [(KT + "playerservice_native_" + name, JNI + name, "fun " + name + "(")
+    jni = [(KT + "playerservice_native_" + name, JNI + name, "fun " + name + "(", "implemented_by")
            for name in ("focus", "routes", "search", "start", "status", "stop")]
-    for src, dst, anchor in CALLS + jni:
+    calls = [(src, dst, anchor, "calls") for src, dst, anchor in CALLS]
+    for src, dst, anchor, relation in calls + jni + FLOWS:
         pair = frozenset((src, dst))
         if pair in seen:
             continue
@@ -114,11 +130,15 @@ def bridge(graph):
         file = node["source_file"]
         lines = (ROOT / file).read_text(encoding="utf-8").splitlines()
         first = int(node["source_location"][1:]) - 1
-        line = next((i + 1 for i in range(first, len(lines)) if anchor in lines[i]), None)
+        indent = len(lines[first]) - len(lines[first].lstrip())
+        # Stop at the closing brace, before a similar call in a later test.
+        end = next((i for i in range(first + 1, len(lines))
+                    if lines[i] == " " * indent + "}"), len(lines))
+        line = next((i + 1 for i in range(first, end) if anchor in lines[i]), None)
         if not line:
             print("Check source anchor", file, anchor)
             continue
-        edges.append(dict(source=src, target=dst, relation="calls", confidence="INFERRED",
+        edges.append(dict(source=src, target=dst, relation=relation, confidence="INFERRED",
                           confidence_score=0.95, weight=1.0, source_file=file,
                           source_location=f"L{line}", _origin="audioswap"))
         seen.add(pair)
@@ -148,17 +168,23 @@ def label(graph):
     report = OUT / "GRAPH_REPORT.md"
     content = re.sub(r"\bCommunity (\d+)\b", lambda m: labels[int(m[1])],
                      report.read_text(encoding="utf-8"))
+    content = re.sub(r'^### (.+) - "\1"$', r"### \1", content, flags=re.MULTILINE)
     report.write_text(content.replace("graphify update .", "python3 tools/graphify_map.py"),
                       encoding="utf-8")
     print(len(graph["nodes"]), "nodes,", len(graph["links"]), "links,", len(labels), "groups")
 
 
 if __name__ == "__main__":
-    run("extract", ".", "--code-only", "--max-workers", "2", "--cargo")
+    # Reconnect all files even after deleting a method. --force bypasses
+    # the graph merge but still reuses Graphify's per-file AST cache.
+    run("extract", ".", "--code-only", "--max-workers", "2", "--cargo", "--force")
     path = OUT / "graph.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     bridge(data)
     save(path, data)
+    # cluster-only reuses an existing label file even with --no-label.
+    # This project derives labels from the new group membership every run.
+    (OUT / ".graphify_labels.json").unlink(missing_ok=True)
     run("cluster-only", ".", "--no-label", "--no-viz")
     data = json.loads(path.read_text(encoding="utf-8"))
     label(data)

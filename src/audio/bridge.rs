@@ -78,6 +78,32 @@ impl Bridge {
         true
     }
 
+    // Keep the next two callbacks, one packet of scheduling margin and
+    // the fade in reach. Never replace the immediate shortage path. Prefer
+    // one capture period (10 ms), otherwise try a shorter matching cycle.
+    // Both channels must repeat across the full insert. An advance spends
+    // the same budget as anticipate(), without raising the Auto target.
+    pub(super) fn cover_probe(&mut self, ring: &Ring, pos: u32, available: u32, count: u32) {
+        let needed = (2 * count + FADE + FRAMES).saturating_sub(available);
+        if self.left != 0 || self.debt != 0 || available < count + FADE || needed == 0 {
+            return;
+        }
+        let seam = pos.wrapping_add(FADE);
+        let mut lag = SHORT;
+        if !repeats(ring, seam, lag) {
+            if needed >= SHORT {
+                return;
+            }
+            lag = match_period(ring, seam, needed.max(FRAMES), SHORT - 1);
+            if !repeats(ring, seam, lag) {
+                return;
+            }
+        }
+        self.lead = lag;
+        self.offset = 0;
+        self.schedule(pos, available, lag, FADE, 0, [false; 2]);
+    }
+
     fn schedule(
         &mut self,
         pos: u32,
@@ -250,6 +276,81 @@ mod tests {
         }
         assert!(!b.anticipate(&signal(|_| [0.; 2]), 0, 560));
         assert!(!b.anticipate(&signal(tone_and_noise), 0, 560));
+    }
+
+    #[test]
+    fn slow_probe_needs_recent_pressure_and_stable_auto_playout() {
+        use crate::{AUTO, audio::Renderer};
+        use std::time::Duration;
+        // With this reserve the ordinary short splice isn't needed.
+        for (mode, age, tail, pending, audible, frames, expected) in [
+            (AUTO, 24, 24, true, true, 1190, SHORT),
+            (AUTO, 19, 24, true, true, 1190, 0),
+            (AUTO, 41, 24, true, true, 1190, 0),
+            (AUTO, 24, 18, true, true, 1190, 0),
+            (AUTO, 24, 24, false, true, 1190, 0),
+            (AUTO, 24, 24, true, false, 1190, 0),
+            (AUTO, 24, 24, true, true, 1440, 0),
+            (1, 24, 24, true, true, 1190, 0),
+        ] {
+            let ring = signal(|i| {
+                let x = i.rem_euclid(120) as f32 * std::f32::consts::TAU / 120.;
+                [x.sin() * 11000., x.cos() * 1200.]
+            });
+            ring.app.mode.store(mode, Relaxed);
+            ring.app.audible.store(audible, Relaxed);
+            ring.write.store(frames, Relaxed);
+            ring.set_probe(pending.then_some(42));
+            ring.retry_tail_ms.store(tail, Relaxed);
+            let mut renderer = Renderer {
+                playing: true,
+                stable: 12000,
+                last_mode: mode,
+                ..Default::default()
+            };
+            renderer.render_at(
+                &ring,
+                &mut [0; 960],
+                ring.origin + Duration::from_millis(age),
+            );
+            assert_eq!(renderer.bridge.span, expected);
+            assert!(!ring.thin.load(Relaxed));
+        }
+    }
+
+    #[test]
+    fn probe_splice_requires_two_matching_channels_and_shares_the_budget() {
+        let voiced = |i: i32| {
+            let x = i.rem_euclid(360) as f32 * std::f32::consts::TAU / 360.;
+            [x.sin() * 9000., x.cos() * 1800.]
+        };
+        let mut b = Bridge::default();
+        for side in 0..2 {
+            let ring = signal(|i| {
+                let mut frame = voiced(i);
+                if i == -30 {
+                    frame[side] = 32000.;
+                }
+                frame
+            });
+            b.cover_probe(&ring, 0, 1100, 480);
+            assert_eq!(b.left, 0);
+        }
+        b.cover_probe(&signal(|_| [0.; 2]), 0, 1100, 480);
+        b.cover_probe(&signal(tone_and_noise), 0, 1100, 480);
+        assert_eq!(b.left, 0);
+        let ring = signal(voiced);
+        b.cover_probe(&ring, 0, 481, 480);
+        assert_eq!(b.left, 0);
+        b.cover_probe(&ring, 0, 1100, 480);
+        assert_eq!(b.left, 360);
+        for i in 0..360 {
+            assert_eq!(b.sample(&ring, 0, 0., 1100), ring.sample(i));
+        }
+        b.cover_probe(&ring, 360, 1100, 480);
+        assert_eq!(b.left, 0);
+        assert!(!b.anticipate(&ring, 360, 1100));
+        assert!(!ring.thin.load(Relaxed));
     }
 
     #[test]
