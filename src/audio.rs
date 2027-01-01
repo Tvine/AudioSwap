@@ -39,6 +39,16 @@ pub struct Ring {
     origin: Instant,
     rendered_us: AtomicU32,
     burst: AtomicU32,
+    // Observed extra frames requested together by the Bluetooth mixer.
+    // Only the probe timer uses this hint, never a playout deadline.
+    grouped_extra: AtomicU32,
+    // The control worker revalidates queued requests after a slow reply.
+    // Only the network receiver publishes gaps and the receive frontier.
+    wanted: [AtomicU64; HISTORY],
+    frontier: AtomicU64,
+    // At most one control exchange is active. A probe covers a range,
+    // but only the PC knows which of its packets already exist.
+    probe: AtomicU64,
     // Output already scheduled across the callback boundary. The source
     // cursor stays pinned until these extra frames have been played.
     bridge_left: AtomicU32,
@@ -68,6 +78,10 @@ impl Ring {
             origin: Instant::now(),
             rendered_us: 0.into(),
             burst: FRAMES.into(),
+            grouped_extra: 0.into(),
+            wanted: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+            frontier: 0.into(),
+            probe: u64::MAX.into(),
             bridge_left: 0.into(),
             retry_tail_ms: 0.into(),
             underruns: 0.into(),
@@ -85,6 +99,7 @@ impl Ring {
         self.playing.store(false, Release);
         self.peak.store(0, Relaxed);
         self.thin.store(false, Relaxed);
+        self.grouped_extra.store(0, Relaxed);
         self.bridge_left.store(0, Relaxed);
         self.disconnected.store(false, Release);
         self.read.store(self.write.load(Acquire) as u32, Release);
@@ -119,6 +134,24 @@ impl Ring {
 
     pub(crate) fn mark_requested(&self, seq: u64) {
         self.sent[seq as usize % HISTORY].store(seq, Release);
+    }
+
+    pub(crate) fn wants(&self, seq: u64) -> bool {
+        self.wanted[seq as usize % HISTORY].load(Acquire) == seq
+            && self.sent[seq as usize % HISTORY].load(Acquire) != seq
+    }
+
+    pub(crate) fn needs_probe(&self, seq: u64) -> bool {
+        self.frontier.load(Acquire) == seq
+    }
+
+    pub(crate) fn set_probe(&self, from: Option<u64>) {
+        self.probe.store(from.unwrap_or(u64::MAX), Release);
+    }
+
+    fn probing(&self, seq: u64) -> bool {
+        let from = self.probe.load(Acquire);
+        seq >= from && seq - from < MAX_RETRIES as u64
     }
 
     fn micros(&self, now: Instant) -> u32 {
@@ -311,6 +344,7 @@ impl Queue {
     fn commit(&mut self, pcm: Option<&repair::Block>, repaired: bool, now: Instant) {
         let id = self.next;
         self.gaps[id as usize % HISTORY] = None;
+        self.ring.wanted[id as usize % HISTORY].store(u64::MAX, Release);
         self.next += 1;
         let r = &self.ring;
         let w = r.write.load(Relaxed) as u32;
@@ -518,6 +552,44 @@ impl Queue {
         self.drain(false, now);
     }
 
+    // Time still available before we need to ask the PC for new audio.
+    // A group of short Bluetooth callbacks can spend several blocks at
+    // once. Budget the additional frames, plus two ms for dispatch.
+    pub(crate) fn probe_slack(&self, now: Instant, rtt: u32) -> Option<Duration> {
+        let r = &self.ring;
+        if r.app.mode.load(Relaxed) != AUTO || !r.playing.load(Acquire) {
+            return None;
+        }
+        let extra = if r.bluetooth.load(Relaxed) {
+            r.grouped_extra.load(Relaxed).div_ceil(48)
+        } else {
+            0
+        };
+        let trip = r.retry_tail_ms.load(Relaxed).max(rtt).max(1);
+        let budget = Duration::from_millis(u64::from(trip) + u64::from(extra) + 2);
+        Some(r.remaining(now, 0).saturating_sub(budget))
+    }
+
+    // A successful forward repair can hide a burst from Adaptive::note:
+    // sequence numbers are continuous even though UDP stopped arriving.
+    // Budget the next probe and any part of a second trip not covered
+    // by the first reply. Do not extend an outstanding gap's deadline.
+    pub(crate) fn repaired_ahead(&mut self, now: Instant, packets: u32, check_ms: u32) {
+        let r = &self.ring;
+        if packets < 3
+            || self.fec != repair::Scheme::Sliding
+            || r.app.mode.load(Relaxed) != AUTO
+            || !r.playing.load(Acquire)
+        {
+            return;
+        }
+        let rtt = r.retry_tail_ms.load(Relaxed).min(65);
+        let short = rtt.saturating_sub(packets * 5);
+        let callback = (r.burst.load(Relaxed) / 96).min(15);
+        self.adaptive
+            .reserve_for_retry(now, check_ms + short, rtt + callback);
+    }
+
     pub fn waiting(&self) -> bool {
         self.next < self.end
     }
@@ -543,6 +615,9 @@ impl Queue {
         self.last_underruns = r.underruns.load(Relaxed);
         self.next = self.end;
         self.gaps.fill(None);
+        for id in &r.wanted {
+            id.store(u64::MAX, Release);
+        }
         self.fade_in = true;
         self.pending_prediction = None;
         self.adaptive = Adaptive::new(Instant::now());
@@ -572,8 +647,9 @@ impl Queue {
         while let Some(gap) = self.gap(self.next) {
             let cursor = self.next;
             let r = &self.ring;
-            let in_flight =
-                sliding && r.sent[self.next as usize % HISTORY].load(Acquire) == self.next;
+            let in_flight = sliding
+                && (r.sent[self.next as usize % HISTORY].load(Acquire) == self.next
+                    || r.probing(self.next));
             let guard = Duration::from_millis(if in_flight { 1 } else { 2 });
             let low = r.playing.load(Acquire) && r.remaining(now, 0) <= guard;
             if low && now.saturating_duration_since(gap.seen) >= Duration::from_millis(1) {
@@ -610,6 +686,7 @@ impl Queue {
                 continue;
             };
             if self.requested[n as usize % HISTORY] == Some(n)
+                || r.probing(n)
                 || r.sent[n as usize % HISTORY].load(Acquire) == n
                 || (!(burst && fresh)
                     && now.saturating_duration_since(gap.seen) < Duration::from_millis(1))
@@ -724,6 +801,7 @@ impl Queue {
         // burst. A packet arriving later never restarts another hole's clock.
         let missing_end = if parity { last + 1 } else { last };
         for seq in self.end..missing_end {
+            self.ring.wanted[seq as usize % HISTORY].store(seq, Release);
             self.gaps[seq as usize % HISTORY] = Some(Gap {
                 seq,
                 seen: now,
@@ -740,7 +818,13 @@ impl Queue {
             return;
         }
         *slot = Some((n, pcm.try_into().unwrap()));
-        self.end = self.end.max(last + 1);
+        if !parity {
+            self.ring.wanted[n as usize % HISTORY].store(u64::MAX, Release);
+        }
+        if last >= self.end {
+            self.end = last + 1;
+            self.ring.frontier.store(self.end, Release);
+        }
         self.drain(false, now);
     }
 }
@@ -776,7 +860,45 @@ fn scale_stereo(samples: [f32; 2], gain: f32) -> u32 {
 }
 
 #[derive(Default)]
+struct CallbackGroups {
+    // At 48 kHz one entry per ms is sufficient for the probe timer.
+    // Fixed storage on the audio thread, no locks or allocations.
+    seen: [Option<Instant>; 30],
+    frames: u32,
+    previous: Option<(Instant, u32)>,
+}
+
+impl CallbackGroups {
+    fn observe(&mut self, now: Instant, count: u32) -> u32 {
+        // Count only closely batched callbacks. A regular 2 ms mixer
+        // must not look like a continuous group of small callbacks.
+        let joined = self
+            .previous
+            .replace((now, count))
+            .is_some_and(|(t, frames)| {
+                let half = u64::from(frames) * 1000 / 96;
+                now.saturating_duration_since(t) <= Duration::from_micros(half.min(2000))
+            });
+        self.frames = if joined {
+            self.frames.saturating_add(count)
+        } else {
+            count
+        }
+        .min(1440);
+        if joined && self.frames > 0 {
+            self.seen[(self.frames.div_ceil(48) - 1) as usize] = Some(now);
+        }
+        let largest = self
+            .seen
+            .iter()
+            .rposition(|last| last.is_some_and(|t| now.saturating_duration_since(t) < SECOND));
+        largest.map_or(0, |i| ((i as u32 + 1) * 48).saturating_sub(count))
+    }
+}
+
+#[derive(Default)]
 pub struct Renderer {
+    groups: CallbackGroups,
     playing: bool,
     prefill_frames: u32,
     fraction: f32,
@@ -843,6 +965,16 @@ impl Renderer {
         // Pin the latest window before taking the write snapshot. During a
         // long open even the oldest physical slot may already have wrapped.
         let first = ring.priming.load(Acquire);
+        let bt = ring.bluetooth.load(Relaxed);
+        if first || (!bt && self.groups.previous.is_some()) {
+            self.groups = CallbackGroups::default();
+        }
+        let extra = if bt {
+            self.groups.observe(now, count)
+        } else {
+            0
+        };
+        ring.grouped_extra.store(extra, Relaxed);
         if first {
             ring.priming.store(false, Release);
         }
@@ -1021,6 +1153,61 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_groups_expire_and_reset_when_the_route_changes() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut render = Renderer::default();
+        let t = ring.origin;
+        let mut samples = [0; 384];
+        ring.bluetooth.store(true, Relaxed);
+        for _ in 0..5 {
+            render.render_at(&ring, &mut samples, t);
+        }
+        assert_eq!(ring.grouped_extra.load(Relaxed), 16 * 48);
+        render.render_at(&ring, &mut samples, t + Duration::from_millis(999));
+        assert_eq!(ring.grouped_extra.load(Relaxed), 16 * 48);
+        render.render_at(&ring, &mut samples, t + Duration::from_millis(1004));
+        assert_eq!(ring.grouped_extra.load(Relaxed), 0);
+        for _ in 0..12 {
+            render.render_at(&ring, &mut samples, t + 2 * SECOND);
+        }
+        assert_eq!(ring.grouped_extra.load(Relaxed), (30 - 4) * 48);
+        ring.bluetooth.store(false, Relaxed);
+        render.render_at(&ring, &mut samples, t + 2 * SECOND);
+        ring.bluetooth.store(true, Relaxed);
+        render.render_at(&ring, &mut samples, t + 2 * SECOND);
+        assert_eq!(ring.grouped_extra.load(Relaxed), 0);
+        for i in 1..50 {
+            render.render_at(
+                &ring,
+                &mut samples,
+                t + 2 * SECOND + Duration::from_millis(4 * i),
+            );
+        }
+        assert_eq!(ring.grouped_extra.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn probe_budget_accounts_for_grouped_output_without_moving_playout() {
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let queue = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        let now = ring.origin;
+        assert!(queue.probe_slack(now, 8).is_none());
+        ring.playing.store(true, Release);
+        ring.write.store(48 * 40, Release);
+        ring.retry_tail_ms.store(14, Relaxed);
+        let deadline = ring.remaining(now, 0);
+        assert_eq!(deadline, Duration::from_millis(40));
+        assert_eq!(queue.probe_slack(now, 8), Some(Duration::from_millis(24)));
+        ring.bluetooth.store(true, Relaxed);
+        ring.grouped_extra.store(15 * 48, Relaxed);
+        assert_eq!(queue.probe_slack(now, 8), Some(Duration::from_millis(9)));
+        assert_eq!(queue.probe_slack(now, 25), Some(Duration::ZERO));
+        assert_eq!(ring.remaining(now, 0), deadline);
+        ring.app.mode.store(1, Relaxed);
+        assert!(queue.probe_slack(now, 8).is_none());
+    }
 
     #[test]
     fn exact_audio_after_two_consecutive_drops() {

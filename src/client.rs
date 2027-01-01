@@ -1,5 +1,7 @@
 mod output;
 mod push;
+#[cfg(all(test, not(target_os = "android")))]
+mod recovery_tests;
 
 use super::*;
 use anyhow::Context;
@@ -284,6 +286,7 @@ impl Output for Arc<Ring> {}
 // Watch new loss, brief playout interruptions and sustained reliance on
 // repairs. A high cumulative loss percentage by itself cannot cause a switch.
 const UDP_CHECK: Duration = Duration::from_millis(40);
+const CHECK_MIN: Duration = Duration::from_millis(12);
 const CHECK_EARLY: Duration = Duration::from_millis(16);
 const FAILOVER: Duration = Duration::from_millis(80);
 
@@ -297,10 +300,14 @@ impl Batch {
     // Keep the receiver's single cursor. Only a fresh authenticated PCM
     // block can complete a handoff, never a repair or a duplicate prefix.
     fn deliver(self, session: &Session, queue: &mut Queue, ring: &Ring) -> bool {
-        let now = Instant::now();
+        self.deliver_at(session, queue, ring, Instant::now())
+    }
+
+    fn deliver_at(self, session: &Session, queue: &mut Queue, ring: &Ring, now: Instant) -> bool {
         let ordered = matches!(self, Self::Stream(_));
         let (Self::Repair(mut bytes) | Self::Stream(mut bytes)) = self;
         let mut started = false;
+        let mut ahead = 0;
         for packet in bytes.as_chunks_mut::<PACKET>().0 {
             if let Some((seq, pcm)) = session.open(packet) {
                 if ordered && !started {
@@ -310,10 +317,14 @@ impl Batch {
                     queue.resume_at(seq, now);
                     started = true;
                 } else if !ordered && seq >= queue.cursor() {
+                    ahead += u32::from(seq == queue.frontier());
                     ring.mark_requested(seq);
                 }
                 queue.push_at(seq, pcm, now);
             }
+        }
+        if ahead > 0 {
+            queue.repaired_ahead(now, ahead, CHECK_EARLY.as_millis() as u32);
         }
         started
     }
@@ -353,6 +364,7 @@ struct Health {
     frontier: u64,
     progress: Instant,
     probe: Option<(Instant, u64)>,
+    check: Duration,
 }
 impl Health {
     fn new(now: Instant) -> Self {
@@ -363,6 +375,15 @@ impl Health {
             frontier: 0,
             progress: now,
             probe: None,
+            check: CHECK_EARLY,
+        }
+    }
+
+    fn on_udp(&mut self, now: Instant, next: u64, received: u64) {
+        // A late copy of audio already supplied over TLS must not restart
+        // the timer, even when it advances the UDP-only counter.
+        if next > received {
+            self.observe(now, next);
         }
     }
 
@@ -370,6 +391,7 @@ impl Health {
         if frontier > self.frontier {
             self.frontier = frontier;
             self.progress = now;
+            self.check = CHECK_EARLY;
             self.probe = None;
         }
     }
@@ -380,7 +402,7 @@ impl Health {
     fn should_probe(&self, now: Instant, push: bool, from: u64) -> bool {
         let age = now.saturating_duration_since(self.progress);
         match self.probe {
-            None => age >= if push { CHECK_EARLY } else { UDP_CHECK },
+            None => age >= if push { self.check } else { UDP_CHECK },
             Some((time, cursor)) => {
                 push && from > cursor
                     && now.saturating_duration_since(time) >= Duration::from_millis(10)
@@ -397,11 +419,55 @@ impl Health {
                 }))
         {
             Duration::from_millis(1)
-        } else if push && self.probe.is_none() {
-            CHECK_EARLY
+        } else if self.probe.is_none() {
+            // recv_from can return for stale, invalid or duplicate packets.
+            // Arm only the remaining interval, rounding up to a nonzero ms.
+            let delay = if push { self.check } else { UDP_CHECK };
+            let left = delay.saturating_sub(now.saturating_duration_since(self.progress));
+            Duration::from_millis(left.as_micros().div_ceil(1000).max(1) as u64)
         } else {
             UDP_CHECK
         }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        queue: &mut Queue,
+        features: Features,
+        rtt: u32,
+        wake: &std::sync::mpsc::SyncSender<Request>,
+    ) -> Duration {
+        // Known holes have earlier deadlines than a speculative tail.
+        if features.retry && queue.waiting() {
+            queue.request_missing(now, rtt, wake);
+        }
+        if !features.live {
+            return if queue.waiting() {
+                Duration::from_millis(1)
+            } else {
+                UDP_CHECK
+            };
+        }
+        if features.push
+            && self.probe.is_none()
+            && let Some(slack) = queue.probe_slack(now, rtt)
+        {
+            let age = now.saturating_duration_since(self.progress);
+            self.check = self.check.min((age + slack).max(CHECK_MIN));
+        }
+        let from = queue.frontier();
+        if self.should_probe(now, features.push, from) {
+            let request = if features.push {
+                Request::Probe(from)
+            } else {
+                Request::Wake
+            };
+            if wake.try_send(request).is_ok() {
+                self.probe = Some((now, from));
+            }
+        }
+        self.timeout(now, features.push, queue.waiting())
     }
 
     fn stalled(&self, now: Instant, sent: u64) -> bool {
@@ -429,6 +495,46 @@ impl Health {
         self.last_bad[2] = Some(now);
         self.last_bad[0].is_some_and(|start| now.duration_since(start) <= 4 * SECOND)
     }
+}
+
+// A request can wait behind a TLS round trip. Drop expired and already
+// filled holes before dispatch. If the entire job is obsolete, use the next
+// queued job immediately instead of spending a round trip on an empty one.
+fn prepare(
+    mut pending: Request,
+    requests: &std::sync::mpsc::Receiver<Request>,
+    feedback: &Ring,
+    start: Instant,
+) -> (Vec<u64>, Option<u64>) {
+    loop {
+        match pending {
+            Request::Retry(batch) => {
+                let retry: Vec<_> = batch
+                    .into_iter()
+                    .filter(|&(id, deadline)| deadline > start && feedback.wants(id))
+                    .map(|(id, _)| id)
+                    .take(MAX_RETRIES)
+                    .inspect(|&id| feedback.mark_requested(id))
+                    .collect();
+                if !retry.is_empty() {
+                    return (retry, None);
+                }
+            }
+            Request::Probe(seq) if feedback.needs_probe(seq) => {
+                return (
+                    (seq..seq.saturating_add(MAX_RETRIES as u64)).collect(),
+                    Some(seq),
+                );
+            }
+            Request::Probe(_) => (),
+            Request::Wake => break,
+        }
+        let Ok(next) = requests.try_recv() else {
+            break;
+        };
+        pending = next;
+    }
+    (Vec::new(), None)
 }
 
 fn stats(app: &App, retry_enabled: bool, live_from: Option<u64>, retry: Vec<u64>) -> Stats {
@@ -495,21 +601,14 @@ fn stream<P: Output>(
                 if live_from.is_none() && from != u64::MAX {
                     live_from = Some(from);
                 }
-                let mut wait_from = None;
-                let retry = match pending {
-                    Request::Retry(batch) if live_from.is_none() => batch
-                        .into_iter()
-                        .filter_map(|(id, deadline)| (deadline > start).then_some(id))
-                        .inspect(|&id| feedback.mark_requested(id))
-                        .collect(),
-                    Request::Probe(seq) if live_from.is_none() && features.push => {
-                        wait_from = Some(seq);
-                        (seq..seq.saturating_add(MAX_RETRIES as u64)).collect()
-                    }
-                    _ => Vec::new(),
+                let (retry, wait_from) = if live_from.is_none() {
+                    prepare(pending, &requests, feedback, start)
+                } else {
+                    (Vec::new(), None)
                 };
                 let mut stat = stats(app, retry_enabled, live_from, retry);
                 stat.wait_from = wait_from;
+                feedback.set_probe(wait_from);
                 send(&mut tls, &stat)?;
                 if features.push
                     && let Some(from) = live_from
@@ -545,6 +644,9 @@ fn stream<P: Output>(
                         }
                     }
                     _ => bail!("Неверный ответ ПК"),
+                }
+                if wait_from.is_some() {
+                    feedback.set_probe(None);
                 }
                 // A probe may include a deliberate wait for new PCM. It is
                 // not a network RTT measurement.
@@ -614,7 +716,7 @@ fn stream<P: Output>(
                                 // Only an authenticated UDP packet proves this
                                 // path is alive. TLS repairs must not reset it.
                                 if let Some(last) = features.fec.last_data(seq) {
-                                    health.observe(Instant::now(), last + 1);
+                                    health.on_udp(Instant::now(), last + 1, queue.frontier());
                                 }
                                 queue.push(seq, pcm)
                             }
@@ -644,34 +746,26 @@ fn stream<P: Output>(
                     // Older PCs need a new socket and session.
                     break;
                 }
-                if features.live && !reliable {
-                    if udp_failed
+                if features.live
+                    && !reliable
+                    && (udp_failed
                         || health.stalled(now, sent.load(Acquire))
                         || (now.duration_since(last) >= Duration::from_millis(50)
-                            && health.repeating(now, &queue))
-                    {
-                        // Latch until this session ends. Probing a broken UDP
-                        // path periodically would reintroduce the stutter.
-                        reliable = true;
-                        draining = (!udp_failed).then_some(now);
-                        switch.store(queue.cursor(), Release);
-                        let _ = wake.try_send(Request::Wake);
-                    } else if health.should_probe(now, features.push, queue.frontier()) {
-                        let request = if features.push {
-                            Request::Probe(queue.frontier())
-                        } else {
-                            Request::Wake
-                        };
-                        if wake.try_send(request).is_ok() {
-                            health.probe = Some((now, queue.frontier()));
-                        }
-                    }
-                }
-                if retry_enabled && !reliable && queue.waiting() {
-                    queue.request_missing(now, rtt.load(Relaxed), &wake);
+                            && health.repeating(now, &queue)))
+                {
+                    // Latch until this session ends. Probing a broken UDP
+                    // path periodically would reintroduce the stutter.
+                    reliable = true;
+                    draining = (!udp_failed).then_some(now);
+                    switch.store(queue.cursor(), Release);
+                    let _ = wake.try_send(Request::Wake);
                 }
                 if !reliable || draining.is_some() {
-                    let desired = health.timeout(now, features.push, queue.waiting() || reliable);
+                    let desired = if reliable {
+                        Duration::from_millis(1)
+                    } else {
+                        health.poll(now, &mut queue, features, rtt.load(Relaxed), &wake)
+                    };
                     if timeout != desired {
                         timeout = desired;
                         udp_failed = udp.set_read_timeout(Some(timeout)).is_err();
@@ -805,6 +899,153 @@ pub fn run<P: Output>(
 mod tests {
     use super::*;
     #[test]
+    fn probe_ranges_do_not_spend_a_retry_on_unavailable_audio() {
+        let start = Instant::now();
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        q.push_at(0, &[10; PCM], start);
+        ring.set_probe(Some(1));
+        q.push_at(4, &[10; PCM], start);
+        let at = start + Duration::from_millis(2);
+        assert!(q.retries(at, 4).is_empty());
+        // A short answer contains only the first two missing packets.
+        let session = Session::new([37; 36]);
+        let reply = (1..=2)
+            .flat_map(|id| session.seal(id, &[12; PCM]))
+            .collect();
+        Batch::Repair(reply).deliver_at(&session, &mut q, &ring, at);
+        ring.set_probe(None);
+        assert_eq!(q.after_request, 2);
+        let remaining = q.retries(at, 4);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, 3);
+        q.push_at(3, &[10; PCM], at);
+        assert_eq!((q.received, q.lost, q.recovered), (3, 0, 2));
+    }
+
+    #[test]
+    fn probe_delay_clamps_to_twelve_ms_only_when_reserve_is_tight() {
+        let start = Instant::now();
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        let mut render = audio::Renderer::default();
+        for n in 0..8 {
+            q.push_at(n, &[25; PCM], start);
+        }
+        render.render_at(&ring, &mut [0; 480], start);
+        let features = Features {
+            live: true,
+            push: true,
+            retry: true,
+            fec: repair::Scheme::Sliding,
+        };
+        let (wake, requests) = std::sync::mpsc::sync_channel(2);
+        for (rtt, expected) in [(4, 16), (19, 14), (25, 12)] {
+            let mut h = Health::new(start);
+            h.on_udp(start, 8, 7);
+            assert_eq!(
+                h.poll(start, &mut q, features, rtt, &wake),
+                Duration::from_millis(expected)
+            );
+            let at = start + Duration::from_millis(expected);
+            assert!(!h.should_probe(at - Duration::from_millis(1), true, 8));
+            assert!(h.should_probe(at, true, 8));
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn early_probe_uses_an_absolute_deadline_and_drops_stale_work() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        let mut h = Health::new(start);
+        let features = Features {
+            live: true,
+            push: true,
+            retry: true,
+            fec: repair::Scheme::Sliding,
+        };
+        let (wake, requests) = std::sync::mpsc::sync_channel(2);
+        // The first four fragments arrived via TLS. Neither a late copy
+        // nor a reordered prefix should restart the initial timer.
+        for n in 0..4 {
+            q.push_at(n, &[12; PCM], start);
+        }
+        h.on_udp(at(11), 4, q.frontier());
+        h.on_udp(at(13), 2, q.frontier());
+        assert_eq!(
+            h.poll(at(13), &mut q, features, 5, &wake),
+            Duration::from_millis(3)
+        );
+        assert!(requests.try_recv().is_err());
+        h.poll(at(16), &mut q, features, 5, &wake);
+        let queued = requests.try_recv().unwrap();
+        assert!(matches!(queued, Request::Probe(4)));
+        // A new UDP fragment reaches the device before TLS can send.
+        h.on_udp(at(17), 5, q.frontier());
+        q.push_at(4, &[12; PCM], at(17));
+        assert_eq!(prepare(queued, &requests, &ring, at(18)), (vec![], None));
+        assert!(!h.stalled(at(90), 15));
+        assert!(h.stalled(at(97), 15));
+    }
+
+    #[test]
+    fn earlier_holes_win_and_repaired_packets_leave_the_send_queue() {
+        let start = Instant::now();
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        let mut h = Health::new(start);
+        let features = Features {
+            live: true,
+            push: true,
+            retry: true,
+            fec: repair::Scheme::Sliding,
+        };
+        let (wake, requests) = std::sync::mpsc::sync_channel(2);
+        q.push_at(0, &[12; PCM], start);
+        q.push_at(4, &[12; PCM], start);
+        let due = start + CHECK_EARLY;
+        h.poll(due, &mut q, features, 4, &wake);
+        let holes = requests.try_recv().unwrap();
+        assert!(matches!(holes, Request::Retry(_)));
+        q.push_at(2, &[12; PCM], due);
+        assert_eq!(prepare(holes, &requests, &ring, due), (vec![1, 3], None));
+        let next = requests.try_recv().unwrap();
+        assert_eq!(
+            prepare(next, &requests, &ring, due),
+            ((5..13).collect(), Some(5))
+        );
+        let old = Request::Retry(vec![
+            (1, due + SECOND),
+            (2, due + SECOND),
+            (3, due + SECOND),
+        ]);
+        assert_eq!(prepare(old, &requests, &ring, due), (vec![], None));
+        // Repair by parity while the worker is busy also cancels a send.
+        let ring = Ring::new(App::new(PathBuf::new()));
+        let mut encoder = repair::Encoder::with_scheme(repair::Scheme::Sliding);
+        let mut q = Queue::with_scheme(ring.clone(), repair::Scheme::Sliding);
+        for id in 0..4 {
+            if id != 1 {
+                q.push_at(id, &[1; PCM], start);
+            }
+            if id == 3 {
+                q.request_missing(start + Duration::from_millis(2), 4, &wake);
+            }
+            for (p, bytes) in encoder.encode(id, &[1; PCM], true, 0) {
+                q.push_at(p, &bytes, due);
+            }
+        }
+        assert_eq!(q.recovered, 1);
+        assert_eq!(
+            prepare(requests.try_recv().unwrap(), &requests, &ring, due),
+            (vec![], None)
+        );
+    }
+
+    #[test]
     fn distinguishes_unreachable_pc_from_pairing_failures() {
         assert_eq!(
             JoinIssue::connect(ErrorKind::ConnectionRefused),
@@ -889,7 +1130,7 @@ mod tests {
         assert_eq!(h.timeout(at(800), true, false), UDP_CHECK);
         h.observe(at(810), 77);
         assert!(!h.stalled(at(815), 78));
-        assert_eq!(h.timeout(at(815), true, false), CHECK_EARLY);
+        assert_eq!(h.timeout(at(815), true, false), Duration::from_millis(11));
     }
 
     #[test]

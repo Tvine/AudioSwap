@@ -116,12 +116,16 @@ impl Adaptive {
             return false;
         }
         // Budget normal reordering and dispatch even if we can send early.
+        self.reserve_for_retry(now, pause_ms, rtt_ms);
+        age < Duration::from_millis(1)
+    }
+
+    pub fn reserve_for_retry(&mut self, now: Instant, pause_ms: u32, rtt_ms: u32) {
         let margin = ((pause_ms + rtt_ms.min(65) + 3).div_ceil(5) * 5).min(65);
         if self.target < margin {
             self.target = margin;
             self.stable = now;
         }
-        age < Duration::from_millis(1)
     }
 
     pub fn interrupt(&mut self) {
