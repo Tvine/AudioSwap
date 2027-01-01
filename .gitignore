@@ -18,3 +18,4 @@ dist/
 *.token
 identity.json
 phones.json
+/graphify-out/
