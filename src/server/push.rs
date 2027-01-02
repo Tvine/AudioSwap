@@ -132,7 +132,19 @@ impl Server {
                 if ack || !bytes.is_empty() || last_send.elapsed() >= KEEPALIVE {
                     let count = (bytes.len() / PACKET) as u8;
                     record.clear();
-                    send(&mut record, &Reply::Flow { next, count, ack })?;
+                    send(
+                        &mut record,
+                        &Reply::Flow {
+                            next,
+                            count,
+                            ack,
+                            pc: if ack {
+                                self.app.trace.pc_report()
+                            } else {
+                                None
+                            },
+                        },
+                    )?;
                     record.extend_from_slice(&bytes);
                     // Only queue a new frame when rustls's previous buffer is
                     // empty. A partial socket write stays in rustls until flush.
@@ -145,7 +157,9 @@ impl Server {
             }
             if tls.conn.wants_write() {
                 match tls.flush() {
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        self.app.trace.capture.backpressure.fetch_add(1, Relaxed);
+                    }
                     other => other?,
                 }
             }

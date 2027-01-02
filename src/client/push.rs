@@ -16,7 +16,13 @@ pub(super) fn receive_audio(
     let mut confirmed = cursor;
     let mut pending = true;
     while app.running() {
-        let Reply::Flow { next, count, ack } = receive::<Reply>(tls)? else {
+        let Reply::Flow {
+            next,
+            count,
+            ack,
+            pc,
+        } = receive::<Reply>(tls)?
+        else {
             bail!("Неверный ответ ПК");
         };
         ensure!(
@@ -24,6 +30,7 @@ pub(super) fn receive_audio(
                 && next.saturating_sub(cursor) >= u64::from(count)
                 && next >= cursor
         );
+        app.trace.receive_pc(pc);
         if ack {
             ensure!(pending);
             pending = false;

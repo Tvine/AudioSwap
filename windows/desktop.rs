@@ -1,6 +1,10 @@
 //! Classic Win32 single-window host. All GDI resources stay on the message thread.
 #![allow(unsafe_op_in_unsafe_fn)]
-use audioswap::{App, State, addresses, server::Server};
+use audioswap::{
+    App, State, addresses,
+    journal::{Journal, Platform},
+    server::Server,
+};
 use std::{
     cell::RefCell,
     env,
@@ -10,6 +14,11 @@ use std::{
     sync::{Arc, OnceLock, atomic::Ordering},
     thread,
     time::{Duration, Instant},
+};
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, sync::mpsc};
+use windows_sys::{
+    Wdk::System::SystemServices::RtlGetVersion,
+    Win32::{System::SystemInformation::OSVERSIONINFOW, UI::Controls::Dialogs::*},
 };
 use windows_sys::{
     Win32::{
@@ -45,6 +54,9 @@ struct Host {
     next: Instant,
     clicks: u8,
     details: bool,
+    journal: Arc<Journal>,
+    job: Option<mpsc::Receiver<anyhow::Result<&'static str>>>,
+    notice: Option<(Instant, &'static str)>,
     transition: Instant,
     scene: (bool, bool, bool, bool),
     code: String,
@@ -58,7 +70,20 @@ impl Host {
         Self::at(dir)
     }
     fn at(dir: PathBuf) -> anyhow::Result<Self> {
-        let app = App::new(dir);
+        let mut os = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            RtlGetVersion(&mut os);
+        }
+        let journal = Journal::open(
+            &dir,
+            Platform::Windows {
+                build: os.dwBuildNumber,
+            },
+        );
+        let app = App::logged(dir, journal.clone());
         let name = env::var("COMPUTERNAME").unwrap_or("Windows".into());
         let server = Arc::new(Server::new(app.clone(), &name)?);
         let now = Instant::now();
@@ -74,6 +99,9 @@ impl Host {
             next: now,
             clicks: 0,
             details: false,
+            journal,
+            job: None,
+            notice: None,
             transition: now,
             scene: (false, false, false, false),
             code: String::new(),
@@ -116,7 +144,22 @@ impl Host {
         self.history[63] = (32. * (s.peak as f32 / 32768.).sqrt()) as i32;
         if !s.connected {
             self.clicks = 0;
+        }
+        if !s.code.is_empty() {
             self.details = false;
+        }
+        if let Some(rx) = &self.job {
+            let msg = match rx.try_recv() {
+                Ok(Ok(text)) => Some(text),
+                Err(mpsc::TryRecvError::Empty) => None,
+                _ => Some("Ошибка журнала. Проверьте свободное место"),
+            };
+            if let Some(text) = msg {
+                self.job = None;
+                self.notice = Some((now + Duration::from_secs(5), text));
+            }
+        }
+        if !s.connected {
             self.history.fill(0);
         }
         if self.clicks > 0 && now >= self.next {
@@ -268,8 +311,39 @@ impl Canvas {
         self.rect(312, 34, 7, 7, 7, dot);
         self.label(status, 328, 26, 105, 14, dot, false);
 
-        if h.details && s.connected && !flash {
-            self.diagnostics(&s);
+        if h.details && !pairing {
+            if s.connected {
+                self.diagnostics(&s);
+            } else {
+                self.label("Журнал диагностики", 24, 111, W - 48, 24, WHITE, true);
+                self.label("Последние 30 минут работы", 24, 158, W - 48, 16, DIM, true);
+                self.label(
+                    "Отчёт можно сохранить без подключения",
+                    24,
+                    189,
+                    W - 48,
+                    15,
+                    DIM,
+                    true,
+                );
+            }
+            self.button(24, 190, "Отметить проблему", true);
+            self.button(226, 190, "Экспортировать отчёт", false);
+            self.rect(24, 342, W - 48, 100, 32, PANEL);
+            self.rect(41, 392, W - 82, 1, 1, LINE);
+            self.label("Очистить журнал", 44, 355, 322, 16, WHITE, false);
+            self.label("К подключению", 44, 405, 300, 16, WHITE, false);
+            self.label("‹", 374, 401, 26, 21, DIM, true);
+            let text = if h.job.is_some() {
+                "Подготовка…"
+            } else {
+                h.notice
+                    .filter(|(until, _)| *until > Instant::now())
+                    .map(|(_, text)| text)
+                    .unwrap_or("30 минут работы   ·   Без записи звука")
+            };
+            self.label(text, 16, 458, W - 32, 14, DIM, true);
+            return;
         } else {
             if flash {
                 self.rect(24, 78, W - 48, 178, 32, WHITE);
@@ -370,33 +444,8 @@ impl Canvas {
         self.rect(41, 392, W - 82, 1, 1, LINE);
         self.label("Доверенные устройства", 44, 355, 322, 16, WHITE, false);
         self.label("›", 374, 351, 26, 21, DIM, true);
-        if s.connected {
-            self.label(
-                if h.details {
-                    "К подключению"
-                } else {
-                    "Диагностика"
-                },
-                44,
-                405,
-                300,
-                16,
-                WHITE,
-                false,
-            );
-            self.label(
-                if h.details { "‹" } else { "›" },
-                374,
-                401,
-                26,
-                21,
-                DIM,
-                true,
-            );
-        } else {
-            self.label("Источник", 44, 406, 110, 15, DIM, false);
-            self.label("Системный звук Windows", 159, 406, 243, 15, WHITE, false);
-        }
+        self.label("Диагностика", 44, 405, 300, 16, WHITE, false);
+        self.label("›", 374, 401, 26, 21, DIM, true);
         let footer = if s.connected && !h.details {
             let mode = ["Игры", "Видео", "Музыка", "Авто"][s.mode.min(3) as usize];
             format!("Режим   ·   {mode}")
@@ -610,6 +659,72 @@ unsafe fn dark_caption(hwnd: HWND) {
     );
 }
 
+enum Action {
+    Mark,
+    Export,
+    Clear,
+}
+
+// These dialogs run nested Windows message loops. Never hold a Host borrow.
+unsafe fn save_as(hwnd: HWND) -> Option<PathBuf> {
+    let mut name = wide(&Journal::filename());
+    name.resize(32768, 0);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFile: name.as_mut_ptr(),
+        nMaxFile: name.len() as u32,
+        lpstrFilter: w!("ZIP (*.zip)\0*.zip\0"),
+        lpstrTitle: w!("Экспортировать отчёт"),
+        lpstrDefExt: w!("zip"),
+        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT,
+        ..Default::default()
+    };
+    if GetSaveFileNameW(&mut dialog) == 0 {
+        return None;
+    }
+    let end = name.iter().position(|&c| c == 0)?;
+    Some(OsString::from_wide(&name[..end]).into())
+}
+
+unsafe fn journal_action(hwnd: HWND, action: Action) {
+    if with_host(|h| h.job.is_some()) {
+        return;
+    }
+    let path = match action {
+        Action::Clear
+            if MessageBoxW(
+                hwnd,
+                w!("Удалить журнал на этом ПК? Записи на телефоне сохранятся."),
+                w!("AudioSwap"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) != IDYES =>
+        {
+            return;
+        }
+        Action::Export => {
+            let Some(path) = save_as(hwnd) else { return };
+            Some(path)
+        }
+        _ => None,
+    };
+    let (tx, rx) = mpsc::channel();
+    let journal = with_host(|h| {
+        h.job = Some(rx);
+        h.journal.clone()
+    });
+    let _ = thread::Builder::new()
+        .name("AudioSwap report".into())
+        .spawn(move || {
+            let result = match action {
+                Action::Mark => journal.mark().map(|_| "Проблема отмечена"),
+                Action::Clear => journal.clear().map(|_| "Журнал очищен"),
+                Action::Export => journal.export(&path.unwrap()).map(|_| "Отчёт сохранён"),
+            };
+            let _ = tx.send(result);
+        });
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
@@ -667,6 +782,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if !(24..416).contains(&x) {
                 return 0;
             }
+            if with_host(|h| h.details && h.app.status().code.is_empty()) {
+                if (393..442).contains(&y) {
+                    with_host(|h| h.details = false);
+                } else if (270..322).contains(&y) && !(214..226).contains(&x) {
+                    journal_action(
+                        hwnd,
+                        if x < 214 {
+                            Action::Mark
+                        } else {
+                            Action::Export
+                        },
+                    );
+                } else if (342..392).contains(&y) {
+                    journal_action(hwnd, Action::Clear);
+                }
+                return 0;
+            }
             if (270..322).contains(&y) {
                 with_host(|h| {
                     let s = h.app.status();
@@ -688,8 +820,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 menu(hwnd, true);
             } else if (393..442).contains(&y) {
                 with_host(|h| {
-                    if h.app.status().connected {
-                        h.details = !h.details;
+                    if h.app.status().code.is_empty() && h.clicks == 0 {
+                        h.details = true;
                     }
                 });
             }
@@ -760,7 +892,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("AudioSwap 0.4.3"),
+            w!("AudioSwap 0.4.4"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

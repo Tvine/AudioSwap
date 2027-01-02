@@ -1,7 +1,11 @@
 package dev.tvine.audioswap
 
 import android.Manifest
+import android.content.ClipData
 import android.content.Context
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -93,7 +97,7 @@ private fun Dashboard() {
     var volume by remember { mutableIntStateOf(Controls.volume) }
     var mode by remember { mutableIntStateOf(Controls.mode) }
     var settings by remember { mutableStateOf(false) }
-    var details by remember(link.connected) { mutableStateOf(false) }
+    var details by remember() { mutableStateOf(false) }
     val modes = listOf("Игры", "Видео", "Музыка", "Авто")
     val descriptions = listOf(
         "Быстрый отклик при стабильном Wi-Fi",
@@ -228,40 +232,42 @@ private fun Dashboard() {
                     onValueChangeFinished = { prefs.edit { putInt("volume", volume) } })
                 HorizontalDivider(color = Divider)
                 MenuRow(Symbol.Mode, "Режим", modes[mode]) { settings = true }
-                if (link.connected) {
-                    HorizontalDivider(color = Divider)
-                    MenuRow(Symbol.Chart, "Диагностика", "") { details = true }
-                }
+                HorizontalDivider(color = Divider)
+                MenuRow(Symbol.Chart, "Диагностика", "") { details = true }
             }
         }
     }
-    if (details && link.connected) {
+    if (details) {
         AlertDialog(onDismissRequest = { details = false }, containerColor = SurfaceBlack,
             title = { Text("Диагностика") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    val missing = link.lost + link.recovered
-                    val percent = 100.0 / max(1L, link.received + missing)
-                    val transport = if (link.diagnostics?.reliable == true) "TCP" else "UDP"
-                    Text("${link.ip}  ·  $transport  ·  Стерео 48 кГц", color = Dim)
-                    DiagnosticRow("Пинг", "${link.rtt} мс")
-                    DiagnosticRow("Буфер", "${link.buffer} мс")
-                    DiagnosticRow("Потери до", "%.3f %%".format(missing * percent))
-                    DiagnosticRow("После восстановления", "%.3f %%".format(link.lost * percent))
-                    link.diagnostics?.let { d ->
-                        HorizontalDivider(Modifier.padding(top = 16.dp), color = Divider)
-                        DiagnosticRow("Колебания сети", "${d.jitter} мс")
-                        DiagnosticRow("Восстановлено FEC", (link.recovered - d.afterRequest).toString())
-                        DiagnosticRow("После запроса", if (d.retry) d.afterRequest.toString() else "Выкл.")
-                        DiagnosticRow("Осталось пропусков", link.lost.toString())
-                        DiagnosticRow("Переполнения очереди", d.overflows.toString())
-                        DiagnosticRow("Опустошения очереди", d.underruns.toString())
-                        DiagnosticRow("Сбои вывода Android", d.xruns.toString())
-                        if (!d.retry) Text("Для повторных запросов обновите AudioSwap на ПК.",
-                            fontSize = 13.sp, color = Dim, modifier = Modifier.padding(top = 12.dp))
+                    JournalActions()
+                    if (link.connected) {
+                        HorizontalDivider(Modifier.padding(vertical = 14.dp), color = Divider)
+                        val missing = link.lost + link.recovered
+                        val percent = 100.0 / max(1L, link.received + missing)
+                        val transport = if (link.diagnostics?.reliable == true) "TCP" else "UDP"
+                        Text("${link.ip}  ·  $transport  ·  Стерео 48 кГц", color = Dim)
+                        DiagnosticRow("Пинг", "${link.rtt} мс")
+                        DiagnosticRow("Буфер", "${link.buffer} мс")
+                        DiagnosticRow("Потери до", "%.3f %%".format(missing * percent))
+                        DiagnosticRow("После восстановления", "%.3f %%".format(link.lost * percent))
+                        link.diagnostics?.let { d ->
+                            HorizontalDivider(Modifier.padding(top = 16.dp), color = Divider)
+                            DiagnosticRow("Колебания сети", "${d.jitter} мс")
+                            DiagnosticRow("Восстановлено FEC", (link.recovered - d.afterRequest).toString())
+                            DiagnosticRow("После запроса", if (d.retry) d.afterRequest.toString() else "Выкл.")
+                            DiagnosticRow("Осталось пропусков", link.lost.toString())
+                            DiagnosticRow("Переполнения очереди", d.overflows.toString())
+                            DiagnosticRow("Опустошения очереди", d.underruns.toString())
+                            DiagnosticRow("Сбои вывода Android", d.xruns.toString())
+                            if (!d.retry) Text("Для повторных запросов обновите AudioSwap на ПК.",
+                                fontSize = 13.sp, color = Dim, modifier = Modifier.padding(top = 12.dp))
+                        }
+                        Text("Для проверки задержки запустите «Тест синхронизации» на ПК. Bluetooth может добавлять задержку.",
+                            Modifier.padding(top = 16.dp), fontSize = 13.sp, color = Dim, lineHeight = 18.sp)
                     }
-                    Text("Для проверки задержки запустите «Тест синхронизации» на ПК. Bluetooth может добавлять задержку.",
-                        Modifier.padding(top = 16.dp), fontSize = 13.sp, color = Dim, lineHeight = 18.sp)
                 }
             }, confirmButton = { TextButton(onClick = { details = false }) { Text("Закрыть") } })
     }
@@ -367,5 +373,71 @@ private enum class Symbol { Speaker, Mode, Power, Chart, Arrow }
             drawLine(White.copy(alpha = opacity), Offset(t*size.width, center.y-h),
                 Offset(t*size.width, center.y+h+.1f), step*.5f, StrokeCap.Round)
         }
+    }
+}
+
+private enum class JournalAction(val code: Int) {
+    Mark(1), Export(2), Clear(3)
+}
+
+@Composable
+private fun JournalActions() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf(false) }
+    fun run(action: JournalAction) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val report = withContext(Dispatchers.IO) {
+                    val cache = File(context.cacheDir, "reports")
+                    if (action == JournalAction.Export) check(cache.isDirectory || cache.mkdirs())
+                    if (action != JournalAction.Mark) {
+                        cache.listFiles()?.filter { it.isFile }?.forEach { check(it.delete()) }
+                    }
+                    val name = checkNotNull(Native.report(context.noBackupFilesDir.absolutePath,
+                        Build.VERSION.SDK_INT, action.code, cache.absolutePath))
+                    if (action == JournalAction.Export) {
+                        FileProvider.getUriForFile(context, context.packageName + ".reports", File(cache, name))
+                    } else null
+                }
+                if (report != null) {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_STREAM, report)
+                        clipData = ClipData.newRawUri("AudioSwap", report)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(intent, "Экспортировать отчёт"))
+                } else {
+                    val message = if (action == JournalAction.Mark) "Проблема отмечена" else "Журнал очищен"
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(context, "Действие не выполнено. Проверьте свободное место и повторите.",
+                    Toast.LENGTH_LONG).show()
+            } finally {
+                busy = false
+            }
+        }
+    }
+    Text("Последние 30 минут работы. Без записи звука. Отчёт остаётся на устройстве, пока вы не поделитесь им.",
+        color = Dim, fontSize = 13.sp, lineHeight = 18.sp)
+    Button(onClick = { run(JournalAction.Mark) }, enabled = !busy,
+        modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) { Text("Отметить проблему") }
+    OutlinedButton(onClick = { run(JournalAction.Export) }, enabled = !busy,
+        modifier = Modifier.fillMaxWidth()) { Text("Экспортировать отчёт") }
+    TextButton(onClick = { confirm = true }, enabled = !busy,
+        modifier = Modifier.fillMaxWidth()) { Text("Очистить журнал", color = Dim) }
+    if (confirm) {
+        AlertDialog(containerColor = SurfaceBlack, onDismissRequest = { confirm = false },
+            title = { Text("Очистить журнал?") },
+            text = { Text("Записи на телефоне будут удалены. Журнал на ПК сохранится.") },
+            confirmButton = { TextButton(onClick = { confirm = false; run(JournalAction.Clear) }) { Text("Очистить") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } })
     }
 }

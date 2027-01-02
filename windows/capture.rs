@@ -1,5 +1,6 @@
 use super::packetizer::{Packetizer, idle_timeout};
-use audioswap::server::Sender;
+use audioswap::{journal::Event, server::Sender};
+use std::sync::atomic::Ordering::Relaxed;
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -13,6 +14,8 @@ use windows_sys::{
 
 pub fn run(mut sender: Sender) {
     if initialize_mta().is_err() {
+        sender.app.trace.capture.errors.fetch_add(1, Relaxed);
+        sender.app.trace.event(Event::CaptureError);
         return;
     }
     // Give only the WASAPI worker the standard Windows multimedia profile.
@@ -31,6 +34,8 @@ pub fn run(mut sender: Sender) {
         }
         sender.flush_repairs();
         if result.is_err() {
+            sender.app.trace.capture.errors.fetch_add(1, Relaxed);
+            sender.app.trace.event(Event::CaptureError);
             sender.app.set(|s| {
                 s.source = "Проверьте устройство вывода Windows".into();
                 s.peak = 0;
@@ -124,6 +129,15 @@ fn record(sender: &mut Sender, packets: &mut Packetizer) -> anyhow::Result<()> {
             if info.flags.silent {
                 data.fill(0)
             }
+            if info.flags.data_discontinuity {
+                sender
+                    .app
+                    .trace
+                    .capture
+                    .discontinuities
+                    .fetch_add(1, Relaxed);
+                sender.app.trace.event(Event::Discontinuity);
+            }
             packets.push(data, info.flags.data_discontinuity, |block| {
                 sender.send(block)
             })?;
@@ -136,6 +150,8 @@ fn record(sender: &mut Sender, packets: &mut Packetizer) -> anyhow::Result<()> {
             last_input = None;
         }
         if switched.try_recv().is_ok() {
+            sender.app.trace.capture.changes.fetch_add(1, Relaxed);
+            sender.app.trace.event(Event::CaptureChange);
             break;
         }
     }

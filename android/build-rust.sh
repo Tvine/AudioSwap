@@ -11,7 +11,7 @@ build() {
   export "CARGO_TARGET_${key^^}_LINKER=${clang}29-clang"
   export "CARGO_TARGET_${key^^}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
   cargo build --locked --release --lib --target "$target"
-  install -Dm755 "target/$target/release/libaudioswap.so" "android/app/build/rust/$abi/libaudioswap.so"
+  install -Dm755 "${CARGO_TARGET_DIR:-target}/$target/release/libaudioswap.so" "android/app/build/rust/$abi/libaudioswap.so"
 }
 build aarch64-linux-android arm64-v8a aarch64-linux-android
 build armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi

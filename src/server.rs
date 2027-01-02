@@ -38,7 +38,9 @@ impl Sender {
         // A failed datagram is a network loss. Keep capturing WASAPI and
         // filling the repair cache so the phone can recover over TLS, even
         // when Winsock repeatedly reports a socket or routing error.
-        let _ = self.udp.send(&bytes);
+        if self.udp.send(&bytes).is_err() {
+            self.app.trace.capture.send_errors.fetch_add(1, Relaxed);
+        }
     }
     pub fn flush_repairs(&mut self) {
         if let Some(encoder) = &mut self.repair {
@@ -49,6 +51,7 @@ impl Sender {
     }
 
     pub fn send(&mut self, pcm: &[u8; PCM]) -> Result<()> {
+        let started = Instant::now();
         let n = self.seq;
         ensure!(n < repair::REPAIR);
         self.seq += 1;
@@ -73,6 +76,13 @@ impl Sender {
             .max()
             .unwrap_or(0);
         self.app.set(|s| s.peak = u32::from(peak));
+        let c = &self.app.trace.capture;
+        c.packets.store(self.seq, Relaxed);
+        let us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        c.max_send_us.fetch_max(us, Relaxed);
+        if us >= 5000 {
+            c.slow_sends.fetch_add(1, Relaxed);
+        }
         Ok(())
     }
 }
@@ -175,6 +185,11 @@ impl Server {
                     Ok((socket, SocketAddr::V4(peer))) if local(*peer.ip()) => {
                         *self.app.socket.lock().unwrap() = socket.try_clone().ok();
                         let res = self.connect(socket, *peer.ip(), capture);
+                        self.app.finish_trace(if self.app.running() {
+                            Event::Disconnected
+                        } else {
+                            Event::Stopped
+                        });
                         self.app.socket.lock().unwrap().take();
                         self.app.set(|s| {
                             *s = State {
@@ -200,6 +215,7 @@ impl Server {
     }
 
     fn report(&self, stat: Stats, mode: u8) {
+        self.app.trace.receive_phone(stat.phone);
         self.app.mode.store(mode, Relaxed);
         self.app.set(|s| {
             s.mode = mode;
@@ -285,7 +301,9 @@ impl Server {
             (repair::Scheme::Pairs, Reply::Ready)
         };
         send(&mut tls, &reply)?;
+        self.app.begin_trace(&join.phone, join.log, false);
         self.app.set(|s| s.connected = true);
+        self.app.trace.event(Event::Connected);
         let alive = Arc::new(AtomicBool::new(true));
         let extra = Arc::new(AtomicU8::new(0));
         let mut feedback = repair::Feedback::default();
@@ -365,6 +383,11 @@ impl Server {
                             }
                         }
                         reply = Reply::Live {
+                            pc: if can_push && stat.live_from.is_some() {
+                                None
+                            } else {
+                                self.app.trace.pc_report()
+                            },
                             next: cache.next,
                             count: (bytes.len() / PACKET) as u8,
                         };

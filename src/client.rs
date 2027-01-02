@@ -41,8 +41,9 @@ pub fn discover() -> Result<Vec<Peer>> {
 
 // Keep platform errors and certificate contents out of the UI. A failure at
 // one stage does not imply that the preceding network checks failed.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-enum JoinIssue {
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinIssue {
     Address,
     Subnet,
     Refused,
@@ -222,6 +223,7 @@ fn join(
     send(
         &mut tls,
         &Join {
+            log: app.trace.hello(),
             phone: clean(phone),
             token: token.clone(),
             port: udp.local_addr()?.port(),
@@ -553,6 +555,7 @@ fn stats(app: &App, retry_enabled: bool, live_from: Option<u64>, retry: Vec<u64>
     let stat = app.status();
     let mode = app.mode.load(Relaxed);
     Stats {
+        phone: app.trace.phone_report(),
         mode: if !retry_enabled && mode == AUTO {
             1
         } else {
@@ -618,6 +621,10 @@ fn stream<P: Output>(
                 } else {
                     (Vec::new(), None)
                 };
+                if wait_from.is_none() && !retry.is_empty() {
+                    app.trace
+                        .phone_update(|p| p.retries = p.retries.saturating_add(retry.len() as u32));
+                }
                 let mut stat = stats(app, retry_enabled, live_from, retry);
                 stat.wait_from = wait_from;
                 feedback.set_probe(wait_from);
@@ -630,7 +637,8 @@ fn stream<P: Output>(
                 let mut quiet = None;
                 match receive::<Reply>(&mut tls)? {
                     Reply::Pong if !features.live => (),
-                    Reply::Live { next, count } if features.live => {
+                    Reply::Live { next, count, pc } if features.live => {
+                        app.trace.receive_pc(pc);
                         let count = usize::from(count);
                         ensure!(count <= MAX_LIVE && next >= count as u64);
                         produced.store(next, Release);
@@ -707,6 +715,9 @@ fn stream<P: Output>(
             let mut health = Health::new(last);
             let mut reliable = false;
             let mut draining = None;
+            // Keep the first observation precise. During sustained loss the
+            // next sample still includes every counter increment.
+            let mut next_gap = last;
             while app.running() && !heartbeat.is_finished() && !owner.is_finished() {
                 // Continue draining UDP during the first TLS round trip.
                 // Bound dual reception even if Windows pauses on cutover.
@@ -768,6 +779,7 @@ fn stream<P: Output>(
                     // Latch until this session ends. Probing a broken UDP
                     // path periodically would reintroduce the stutter.
                     reliable = true;
+                    app.trace.event(Event::TcpSwitch);
                     draining = (!udp_failed).then_some(now);
                     switch.store(queue.cursor(), Release);
                     let _ = wake.try_send(Request::Wake);
@@ -784,10 +796,27 @@ fn stream<P: Output>(
                     }
                 }
                 if now.duration_since(last) >= Duration::from_millis(50) {
+                    app.trace
+                        .playback(ring.queued(), ring.bluetooth.load(Relaxed));
+                    let mut event = None;
                     app.set(|s| {
+                        let d = queue.diagnostics(retry_enabled);
+                        if now >= next_gap
+                            && (s.lost != queue.lost
+                                || s.diagnostics.as_ref().is_some_and(|prev| {
+                                    prev.underruns != d.underruns
+                                        || prev.overflows != d.overflows
+                                        || prev.xruns != d.xruns
+                                }))
+                        {
+                            next_gap = now + Duration::from_millis(350);
+                            event = Some(Event::PlayoutGap);
+                        } else if s.buffer != ring.target.load(Relaxed) {
+                            event = Some(Event::BufferChange);
+                        }
                         s.diagnostics = Some(Diagnostics {
                             reliable: reliable && draining.is_none(),
-                            ..queue.diagnostics(retry_enabled)
+                            ..d
                         });
                         s.received = queue.received;
                         s.lost = queue.lost;
@@ -796,6 +825,9 @@ fn stream<P: Output>(
                         s.peak = ring.peak.load(Relaxed);
                         s.mode = app.mode.load(Relaxed);
                     });
+                    if let Some(e) = event {
+                        app.trace.event(e);
+                    }
                     last = Instant::now();
                 }
             }
@@ -805,7 +837,9 @@ fn stream<P: Output>(
         drop(wake);
         // An output failure must interrupt the TLS reader even on a silent PC.
         app.close_control();
-        let _ = heartbeat.join();
+        if heartbeat.join().is_ok_and(|result| result.is_err()) && app.running() {
+            app.trace.event(Event::ControlError);
+        }
         owner.join().unwrap()
     })
 }
@@ -833,11 +867,19 @@ pub fn run<P: Output>(
                 ..State::default()
             }
         });
+        app.begin_trace(phone, None, established || attempts > 0);
         match join(&app, &mut peer, phone) {
             Ok((tls, udp, session, features)) => {
+                app.trace.event(Event::Connected);
                 established = true;
                 attempts = 0;
-                if stream(&app, tls, udp, session, features, &open).is_err() {
+                let result = stream(&app, tls, udp, session, features, &open);
+                app.finish_trace(if app.running() {
+                    Event::Disconnected
+                } else {
+                    Event::Stopped
+                });
+                if result.is_err() {
                     app.set(|s| {
                         s.message =
                             "Не удалось запустить звук. Проверьте аудиовыход телефона".into()
@@ -854,6 +896,11 @@ pub fn run<P: Output>(
                     .downcast_ref::<JoinIssue>()
                     .copied()
                     .unwrap_or(JoinIssue::Connect);
+                app.finish_trace(if app.running() {
+                    Event::ConnectError(issue)
+                } else {
+                    Event::Stopped
+                });
                 // One short retry for an initial transport failure, never
                 // repeat a pairing dialog, denial or certificate failure.
                 if !app.running()

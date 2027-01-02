@@ -40,6 +40,9 @@ CALLS = [
     ("src_audio_renderer_render_at", "src_audio_callbackgroups_observe", "self.groups.observe("),
     ("src_android_render", "src_audio_renderer_render", "c.renderer.get()).render("),
     (JNI + "start", "src_client_run", "client::run("),
+    (JNI + "report", "src_journal_journal_export", "log.export("),
+    ("src_journal_journal_export", "src_journal_report_write", "report::write("),
+    ("src_journal_worker", "src_journal_store_store_append", "store.append("),
 ]
 
 # Connections through the network, shared PCM and native callbacks. These
@@ -65,6 +68,10 @@ NAMES = {
     "src_server": "Передача с ПК",
     "src_server_push": "Поток TCP",
     "src_history": "Кэш повторов",
+    "src_journal": "Журнал диагностики",
+    "src_journal_store": "Хранение журнала",
+    "src_journal_report": "Экспорт отчёта",
+    "src_journal_tests": "Тесты журнала",
     "src_repair": "Кодирование FEC",
     "src_repair_dual": "Математика FEC",
     "src_repair_sliding": "Скользящее окно FEC",
@@ -117,7 +124,7 @@ def bridge(graph):
     edges[:] = [e for e in edges if e.get("_origin") != "audioswap"]
     seen = {frozenset((e["source"], e["target"])) for e in edges}
     jni = [(KT + "playerservice_native_" + name, JNI + name, "fun " + name + "(", "implemented_by")
-           for name in ("focus", "routes", "search", "start", "status", "stop")]
+           for name in ("focus", "report", "routes", "search", "start", "status", "stop")]
     calls = [(src, dst, anchor, "calls") for src, dst, anchor in CALLS]
     for src, dst, anchor, relation in calls + jni + FLOWS:
         pair = frozenset((src, dst))

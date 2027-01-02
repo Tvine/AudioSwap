@@ -19,8 +19,11 @@ pub(super) fn play<P: Output>(
         attempts += 1;
         let mut output = match open(ring.clone()) {
             Ok(output) => output,
-            Err(err) if attempts == MAX_ATTEMPTS => return Err(err),
-            Err(_) => {
+            Err(err) => {
+                ring.app.trace.output_error(Event::OutputError);
+                if attempts == MAX_ATTEMPTS {
+                    return Err(err);
+                }
                 // Both the initial device and a replacement route can take
                 // time to become available. Shutdown interrupts the backoff.
                 ring.begin_output();
@@ -40,6 +43,7 @@ pub(super) fn play<P: Output>(
                 output.poll(Instant::now());
             }
         }
+        ring.app.trace.output_error(Event::OutputDisconnected);
         if opened.elapsed() >= 5 * SECOND {
             attempts = 0;
         }

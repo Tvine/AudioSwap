@@ -20,6 +20,8 @@ use std::{
 };
 
 mod adaptive;
+pub mod journal;
+use journal::Event;
 #[cfg(target_os = "android")]
 mod android;
 pub mod audio;
@@ -80,6 +82,7 @@ pub struct State {
 }
 
 pub struct App {
+    pub trace: journal::Trace,
     pub dir: PathBuf,
     pub state: Mutex<State>,
     pub stopped: AtomicBool,
@@ -94,6 +97,7 @@ impl App {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             dir,
+            trace: journal::Trace::default(),
             state: Mutex::default(),
             stopped: AtomicBool::new(false),
             socket: Mutex::new(None),
@@ -201,6 +205,8 @@ fn receive<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T> {
 
 #[derive(Serialize, Deserialize)]
 struct Join {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<journal::Hello>,
     phone: String,
     token: String,
     port: u16,
@@ -227,12 +233,25 @@ enum Reply {
     ReadyPush,
     ReadyFec,
     ReadySliding,
-    Flow { next: u64, count: u8, ack: bool },
-    Live { next: u64, count: u8 },
+    Flow {
+        next: u64,
+        count: u8,
+        ack: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pc: Option<journal::Pc>,
+    },
+    Live {
+        next: u64,
+        count: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pc: Option<journal::Pc>,
+    },
     Pong,
 }
 #[derive(Serialize, Deserialize)]
 struct Stats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phone: Option<journal::Phone>,
     mode: u8,
     received: u64,
     lost: u64,

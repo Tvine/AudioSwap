@@ -6,6 +6,8 @@ use jni::{
     objects::{JIntArray, JObject, JString},
     sys::{jboolean, jint, jstring},
 };
+use journal::{Journal, Platform};
+use std::sync::OnceLock;
 use std::{cell::UnsafeCell, ffi::c_void, ptr::null_mut};
 
 type Handle = *mut c_void;
@@ -120,6 +122,7 @@ impl Stream {
         let bluetooth = ROUTES.lock().unwrap().bluetooth(self.device);
         let old = self.callback.ring.bluetooth.swap(bluetooth, Relaxed);
         if opening || bluetooth != old {
+            self.callback.ring.app.trace.route(bluetooth);
             let size = self.tuner.route(bluetooth, self.burst);
             if self.burst > 0 {
                 self.resize(now, size);
@@ -140,6 +143,7 @@ impl Stream {
 impl client::Output for Stream {
     fn poll(&mut self, now: Instant) {
         if self.callback.ring.stalled(now) {
+            self.callback.ring.app.trace.event(Event::OutputStalled);
             self.callback.ring.disconnected.store(true, Release);
             return;
         }
@@ -148,6 +152,7 @@ impl client::Output for Stream {
             let device = AAudioStream_getDeviceId(self.handle);
             if device > 0 {
                 if self.device > 0 && device != self.device {
+                    self.callback.ring.app.trace.event(Event::DeviceChange);
                     self.callback.ring.disconnected.store(true, Release);
                     return;
                 }
@@ -206,6 +211,49 @@ pub extern "system" fn Java_dev_tvine_audioswap_Native_routes(
     }
 }
 
+// The playback service can be stopped when a report is requested. Keep one
+// writer across activity recreations and consecutive playback sessions.
+static JOURNAL: OnceLock<Arc<Journal>> = OnceLock::new();
+fn journal_at(path: &Path, api: jint) -> Arc<Journal> {
+    JOURNAL
+        .get_or_init(|| Journal::open(path, Platform::Android { api: api as u16 }))
+        .clone()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_tvine_audioswap_Native_report(
+    mut env: JNIEnv,
+    _: JObject,
+    folder: JString,
+    api: jint,
+    action: jint,
+    cache: JString,
+) -> jstring {
+    let mut run = || -> Result<String> {
+        let path: String = env.get_string(&folder)?.into();
+        let log = journal_at(Path::new(&path), api);
+        match action {
+            1 => log.mark()?,
+            2 => {
+                let folder: String = env.get_string(&cache)?.into();
+                let name = Journal::filename();
+                log.export(&Path::new(&folder).join(&name))?;
+                return Ok(name);
+            }
+            3 => log.clear()?,
+            _ => bail!("Unknown action"),
+        }
+        Ok(String::new())
+    };
+    match run() {
+        Ok(value) => env
+            .new_string(value)
+            .map(|s| s.into_raw())
+            .unwrap_or(null_mut()),
+        Err(_) => null_mut(),
+    }
+}
+
 static ACTIVE: Mutex<Option<Arc<App>>> = Mutex::new(None);
 fn json(env: JNIEnv, value: impl Serialize) -> jstring {
     env.new_string(serde_json::to_string(&value).unwrap())
@@ -224,12 +272,13 @@ pub extern "system" fn Java_dev_tvine_audioswap_Native_start(
     dir: JString,
     info: JString,
     model: JString,
+    api: jint,
 ) -> jboolean {
     let mut parse = || -> Result<(Arc<App>, Peer, String)> {
         let path: String = env.get_string(&dir)?.into();
         let peer: String = env.get_string(&info)?.into();
         Ok((
-            App::new(PathBuf::from(path)),
+            App::logged(PathBuf::from(&path), journal_at(Path::new(&path), api)),
             serde_json::from_str(&peer)?,
             env.get_string(&model)?.into(),
         ))
@@ -254,6 +303,7 @@ pub extern "system" fn Java_dev_tvine_audioswap_Native_stop(_: JNIEnv, _: JObjec
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_tvine_audioswap_Native_focus(_: JNIEnv, _: JObject, event: jint) {
     if let Some(app) = ACTIVE.lock().unwrap().as_ref() {
+        app.trace.focus(event);
         app.focus_change(event);
     }
 }

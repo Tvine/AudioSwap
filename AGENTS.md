@@ -37,6 +37,7 @@ graphify query "Renderer Bridge render_at" --budget 450
 | Очередь | `src/audio.rs` → `src/adaptive.rs` | Queue, сроки восстановления, Ring, Adaptive, диагностика |
 | Вывод | `src/audio.rs`, `src/audio/bridge.rs`, `src/audio/bridge/`, `src/audio/resample.rs` | Renderer, группы запросов Bluetooth, плавные стыки, дрейф часов |
 | Невосстановленные пакеты | `src/audio/conceal.rs`, `src/audio/conceal/predict.rs` | Сглаживание пропусков. Подменённые отсчёты остаются потерями в статистике |
+| Журнал диагностики | `src/journal.rs`, `src/journal/{store,report,tests}.rs` | События, снимки, ротация, экспорт ZIP и обмен числовыми показателями. Не записывай в журнал State целиком, звук, IP или данные сопряжения |
 | Устройство Android | `src/android.rs`, `src/client/output.rs`, `PlayerService.kt` | JNI, AAudio, смена выхода, аудиофокус, повторное открытие |
 | Интерфейс | `windows/desktop.rs`, `MainActivity.kt` | Статус и диагностика. Kotlin находится в `android/app/src/main/java/dev/tvine/audioswap/` |
 

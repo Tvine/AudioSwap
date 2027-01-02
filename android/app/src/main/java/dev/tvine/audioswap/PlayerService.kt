@@ -14,7 +14,8 @@ import org.json.JSONObject
 internal object Native {
     init { System.loadLibrary("audioswap") }
     external fun search(): String
-    external fun start(folder: String, peer: String, phone: String): Boolean
+    external fun start(folder: String, peer: String, phone: String, api: Int): Boolean
+    external fun report(folder: String, api: Int, action: Int, cache: String): String?
     external fun status(mode: Int, gain: Int): String
     external fun routes(ids: IntArray, mediaBluetooth: Boolean)
     external fun focus(event: Int)
@@ -154,7 +155,7 @@ class PlayerService : Service() {
             .apply { setReferenceCounted(false); acquire() }
         releaseFocus()
         refreshOutputs()
-        if (Native.start(noBackupFilesDir.absolutePath, peer, Build.MODEL)) handler.post(poll)
+        if (Native.start(noBackupFilesDir.absolutePath, peer, Build.MODEL, Build.VERSION.SDK_INT)) handler.post(poll)
         else stopSelf()
         return START_NOT_STICKY
     }
